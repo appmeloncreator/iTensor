@@ -63,7 +63,7 @@ use super::memory::Memory;
 use super::mipmap_scratch::MipmapScratch;
 use super::owned_kernel::OwnedKernels;
 use super::render_state::{depth_bias_command, DepthBiasCommand};
-use super::render_target::KeptCompatible;
+use super::render_target::{KeptCompatible, KeptFinal};
 use super::resource_ids::{ResourceIds, SamplerIdReads};
 use super::sample_planes::PlanesObjects;
 use super::sampler::{SamplerCount, SamplerKey, SamplerShared};
@@ -305,6 +305,8 @@ pub(super) struct DeviceShared {
     pub(super) attachmentless: Mutex<KeptPasses>,
     /// The compatible passes it keeps, by shape (`render_target::shared_compatible_pass`).
     pub(super) compatible_passes: Mutex<KeptCompatible>,
+    /// The final passes it keeps, by what they are made of (`render_target::kept_final_pass`).
+    pub(super) final_passes: Mutex<KeptFinal>,
     /// The caller's images that move between layouts, and the events' timeline semaphores
     /// (`interop.rs`).
     pub(super) interop: Interop,
@@ -364,13 +366,26 @@ pub(super) struct DeviceShared {
     /// Its command buffers keep execution records (`DeviceOptions::record_executions`): where
     /// not, its encoders build none (`EncoderCore::executed`).
     pub(crate) record_executions: bool,
+    /// It refuses every rebind (`DeviceOptions::refuse_rebinds`): its encoders log no calls
+    /// ([`DeviceShared::logs_calls`]).
+    pub(crate) refuse_rebinds: bool,
     /// Counts the times an image of the device let its views go, under its views lock (a
     /// rebind's or a storage form's new `VkImage`, a detach's stand-in, a reattach): a view kept
     /// by what it was made of (`binding::BindMemo`) is current while this holds.
     pub(crate) views_epoch: AtomicU64,
+    /// The vectors ended render encoders' draws filled, emptied, for the next encoders' draws
+    /// (`render::DrawRooms`).
+    pub(crate) draw_rooms: Mutex<Vec<crate::render::DrawRooms>>,
 }
 
 impl DeviceShared {
+    /// Whether an encoder opened now logs its calls (`replay.rs`): where the device has a buffer
+    /// over host pages, unless it refuses every rebind, the only reader of a log
+    /// (`DeviceOptions::refuse_rebinds`).
+    pub(crate) fn logs_calls(&self) -> bool {
+        !self.refuse_rebinds && self.rebinds.any()
+    }
+
     /// What `create` makes with the `VkPipelineCache` it is handed, its `vkCreate*Pipelines` call:
     /// a cache of the making's own, seeded from the record `making` names
     /// (`ShaderCache::make_pipelines`, `shader_cache/driver.rs`). On a pool's thread the exit waits
@@ -498,6 +513,7 @@ impl Drop for DeviceShared {
         lock(&self.depth_stencil_resolves).destroy(self.vk());
         lock(&self.attachmentless).destroy(self.vk());
         lock(&self.compatible_passes).destroy(self.vk());
+        lock(&self.final_passes).destroy(self.vk());
         // What released variants left (`pipeline/kept.rs`).
         lock(&self.kept).destroy(self);
         // The graphics pipeline libraries, after every pipeline they linked: each linked
@@ -751,6 +767,8 @@ pub(super) struct Parts {
     pub(super) announce_each: BTreeSet<Degradation>,
     /// Its command buffers keep execution records (`DeviceOptions::record_executions`).
     pub(super) record_executions: bool,
+    /// It refuses every rebind (`DeviceOptions::refuse_rebinds`).
+    pub(super) refuse_rebinds: bool,
     /// Its views may reinterpret an image's components ([`DeviceShared`]'s field), outside
     /// `enabled`'s vocabulary.
     pub(super) view_reinterpretation: bool,
@@ -818,6 +836,7 @@ impl Device {
             gpu_times_from_host,
             announce_each,
             record_executions,
+            refuse_rebinds,
             view_reinterpretation,
             generated_commands,
             host_image_copy,
@@ -962,6 +981,21 @@ impl Device {
         // SAFETY: the device is live, of `physical`, and enables timeline semaphores, and
         // `bufferDeviceAddress` where `device_address` says so; `queues` holds at least one of
         // its queues, which nothing uses yet.
+        let priming_has = prime::Has {
+            timestamps: timestamp_bits > 0,
+            device_addresses: device_address,
+            generated_commands: generated_commands.is_some(),
+            sparse_binding: sparse.binds(),
+        };
+        // Raw disk/cache I/O only: starting the ordinary guarded cache or its
+        // worker before priming would change the destructor ordering it protects.
+        let priming_cache = cache.priming(
+            &unsafe { instance.raw.get_physical_device_properties(physical) },
+            compile.profile_fingerprint(),
+            instance.settings,
+            prime::cache_key(priming_has, queue_family),
+            instance.sink().cloned(),
+        );
         if let Err(error) = unsafe {
             prime::prime(
                 &instance.raw,
@@ -971,13 +1005,9 @@ impl Device {
                 queue_family,
                 &queues,
                 Sharing::new(&queue_families),
-                prime::Has {
-                    timestamps: timestamp_bits > 0,
-                    device_addresses: device_address,
-                    generated_commands: generated_commands.is_some(),
-                    sparse_binding: sparse.binds(),
-                },
+                priming_has,
                 generated_commands.as_ref(),
+                priming_cache,
             )
         } {
             scheduler.stop();
@@ -1205,7 +1235,9 @@ impl Device {
             properties,
             announced: Announced::new(&announce_each),
             record_executions,
+            refuse_rebinds,
             views_epoch: AtomicU64::new(0),
+            draw_rooms: Mutex::new(Vec::new()),
             device_address,
             upload_alignment,
             memory: Mutex::new(memory),
@@ -1261,6 +1293,7 @@ impl Device {
             depth_stencil_resolves: Mutex::new(DepthStencilResolveObjects::default()),
             attachmentless: Mutex::default(),
             compatible_passes: Mutex::default(),
+            final_passes: Mutex::default(),
             interop: Interop::default(),
             heap_keys: Default::default(),
             rebinds: Default::default(),

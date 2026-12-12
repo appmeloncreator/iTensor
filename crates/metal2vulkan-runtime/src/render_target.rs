@@ -107,6 +107,7 @@
 
 use super::attachment_stand_in::Cause;
 use super::attachmentless;
+use super::key_hash::KeyMap;
 use super::binding_view::VkView;
 use super::device::lock;
 use super::error::{internal, Error};
@@ -124,7 +125,6 @@ use crate::release;
 use ash::vk;
 use metal2vulkan::bind::ViewSetup;
 use metal2vulkan::device::{DeviceProfile, DriverFact};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What makes two passes compatible: each color index's format (`None` without a texture), the
@@ -299,7 +299,7 @@ pub(super) fn later_steps(layout: &PassLayout) -> impl Iterator<Item = &ResolveS
 }
 
 /// One attachment's operations: of its color or depth aspect, then of its stencil aspect.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Ops {
     load: vk::AttachmentLoadOp,
     store: vk::AttachmentStoreOp,
@@ -652,7 +652,7 @@ const KEPT_SHAPES: usize = 64;
 
 /// The compatible passes a device keeps, by shape ([`shared_compatible_pass`]).
 #[derive(Default)]
-pub(super) struct KeptCompatible(HashMap<PassShape, vk::RenderPass>);
+pub(super) struct KeptCompatible(KeyMap<PassShape, vk::RenderPass>);
 
 impl KeptCompatible {
     /// Destroy every kept pass; the device is idle, and is destroyed next.
@@ -723,34 +723,186 @@ pub(super) fn final_pass(
     }
     let anchor = shape.anchor(device.compile_device().profile());
     let dont_care = DontCare::of(device);
-    let colors: Vec<Ops> = layout
-        .colors
-        .iter()
-        .enumerate()
-        .filter_map(|(index, color)| Some((index, color.as_ref()?)))
-        .map(|(index, color)| color_ops(color, anchor == Some(index as u32), at, dont_care))
-        .collect();
+    // The operations go in this thread's kept vectors: a pass found kept copies none of them.
+    let (mut colors, mut resolves) = FINAL_OPS.take();
+    colors.clear();
+    colors.extend(
+        layout
+            .colors
+            .iter()
+            .enumerate()
+            .filter_map(|(index, color)| Some((index, color.as_ref()?)))
+            .map(|(index, color)| color_ops(color, anchor == Some(index as u32), at, dont_care)),
+    );
     let depth_stencil = layout
         .depth_stencil
         .as_ref()
         .map(|ds| depth_stencil_ops(layout, ds, at, dont_care));
-    let resolves = vec![
-        RESOLVED;
+    resolves.clear();
+    resolves.resize(
         layout
             .colors
             .iter()
             .filter(|c| subpass_resolve(c.as_ref()).is_some())
-            .count()
-    ];
-    create(
+            .count(),
+        RESOLVED,
+    );
+    let pass = kept_final_pass(
         device,
-        shape,
-        &colors,
-        depth_stencil,
-        &resolves,
-        subpass_step(layout).map(step_ops),
-        at.last,
-    )
+        FinalKey {
+            shape,
+            colors: &colors,
+            depth_stencil,
+            resolves: &resolves,
+            depth_stencil_resolve: subpass_step(layout).map(step_ops),
+            resolving: at.last,
+        },
+    );
+    FINAL_OPS.set((colors, resolves));
+    pass
+}
+
+thread_local! {
+    /// The vectors [`final_pass`] puts a pass's operations in, emptied by the next.
+    static FINAL_OPS: std::cell::Cell<(Vec<Ops>, Vec<Ops>)> = std::cell::Cell::default();
+}
+
+/// The most final passes a device keeps ([`kept_final_pass`]): a program's passes take a few
+/// shapes, each with a few sets of load and store operations.
+const KEPT_FINALS: usize = 256;
+
+/// What a final pass is made of: [`create`]'s arguments past the device.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FinalMakings {
+    shape: PassShape,
+    colors: Vec<Ops>,
+    depth_stencil: Option<Ops>,
+    resolves: Vec<Ops>,
+    depth_stencil_resolve: Option<Ops>,
+    resolving: bool,
+}
+
+/// [`FinalMakings`] by reference: what a kept pass is looked up by, hashed and compared as the
+/// makings it stands for, so a lookup that finds one copies nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FinalKey<'a> {
+    shape: &'a PassShape,
+    colors: &'a [Ops],
+    depth_stencil: Option<Ops>,
+    resolves: &'a [Ops],
+    depth_stencil_resolve: Option<Ops>,
+    resolving: bool,
+}
+
+impl FinalKey<'_> {
+    fn to_makings(self) -> FinalMakings {
+        FinalMakings {
+            shape: self.shape.clone(),
+            colors: self.colors.to_vec(),
+            depth_stencil: self.depth_stencil,
+            resolves: self.resolves.to_vec(),
+            depth_stencil_resolve: self.depth_stencil_resolve,
+            resolving: self.resolving,
+        }
+    }
+}
+
+/// What has a [`FinalKey`]: the kept makings, and a key looked up by.
+trait FinalKeyed {
+    fn key(&self) -> FinalKey<'_>;
+}
+
+impl FinalKeyed for FinalMakings {
+    fn key(&self) -> FinalKey<'_> {
+        FinalKey {
+            shape: &self.shape,
+            colors: &self.colors,
+            depth_stencil: self.depth_stencil,
+            resolves: &self.resolves,
+            depth_stencil_resolve: self.depth_stencil_resolve,
+            resolving: self.resolving,
+        }
+    }
+}
+
+impl FinalKeyed for FinalKey<'_> {
+    fn key(&self) -> FinalKey<'_> {
+        *self
+    }
+}
+
+impl std::hash::Hash for FinalMakings {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl std::hash::Hash for dyn FinalKeyed + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl PartialEq for dyn FinalKeyed + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn FinalKeyed + '_ {}
+
+impl<'a> std::borrow::Borrow<dyn FinalKeyed + 'a> for FinalMakings {
+    fn borrow(&self) -> &(dyn FinalKeyed + 'a) {
+        self
+    }
+}
+
+/// The final passes a device keeps, by what they are made of ([`kept_final_pass`]).
+#[derive(Default)]
+pub(super) struct KeptFinal(KeyMap<FinalMakings, vk::RenderPass>);
+
+impl KeptFinal {
+    /// Destroy every kept pass; the device is idle, and is destroyed next.
+    pub(super) fn destroy(&self, raw: &ash::Device) {
+        for &pass in self.0.values() {
+            // SAFETY: the device is idle, so no pending command uses the pass, and no framebuffer
+            // made with it is left (each goes with the command buffer that began it).
+            unsafe { release::object(raw, pass) };
+        }
+    }
+}
+
+/// The device's final pass of `makings`, made now where it keeps none. A render pass is immutable,
+/// so one serves every instance made of the same: made and destroyed for every instance, as
+/// before, it cost a `vkCreateRenderPass2` (where Turnip lays out its attachments in GMEM for
+/// every tile layout) and a `vkDestroyRenderPass` each time a pass ended, 19 times a frame of
+/// iOS's compositor. Past [`KEPT_FINALS`] a pass is made for its instance alone, as before.
+fn kept_final_pass(device: &Device, key: FinalKey<'_>) -> Result<RenderPassObject, Error> {
+    let kept = &device.shared().final_passes;
+    if let Some(&raw) = lock(kept).0.get(&key as &dyn FinalKeyed) {
+        return Ok(RenderPassObject::kept(device, raw));
+    }
+    let makings = key.to_makings();
+    let pass = create(
+        device,
+        &makings.shape,
+        &makings.colors,
+        makings.depth_stencil,
+        &makings.resolves,
+        makings.depth_stencil_resolve,
+        makings.resolving,
+    )?;
+    let mut passes = lock(kept);
+    // Another encoder's may have come first: its pass serves, and this one goes unused.
+    if let Some(&raw) = passes.0.get(&makings) {
+        return Ok(RenderPassObject::kept(device, raw));
+    }
+    if pass.owner == Owner::Holders && passes.0.len() < KEPT_FINALS {
+        let raw = pass.into_kept();
+        passes.0.insert(makings, raw);
+        return Ok(RenderPassObject::kept(device, raw));
+    }
+    Ok(pass)
 }
 
 /// The operations of color attachment `color` in an instance at `at`, the sample planes'

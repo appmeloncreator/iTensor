@@ -296,7 +296,7 @@ use super::render_pass::{
     self, check_memoryless, AspectTarget, Attachment, DepthStencilTarget, PassLayout,
     RenderPassDescriptor, RenderPassProblem, Target, HIDDEN_DEPTH_FORMAT, MAX_COLOR_ATTACHMENTS,
 };
-use super::render_state::{self, DepthBiasRecord, EncoderState, MAX_VIEWPORTS};
+use super::render_state::{self, DepthBiasRecord, EncoderState, PerViewport, MAX_VIEWPORTS};
 use super::render_state::{Compensation, DepthBiasEffect, WrittenDepthClamp};
 use super::render_target::{self, covers, PassShape, Position, RenderPassObject};
 use super::render_values::{LoadAction, ScissorRect, StoreAction, StoreActionOptions, Viewport};
@@ -325,8 +325,8 @@ pub use late_resolve::ResolveTarget;
 use metal2vulkan::bind::BindingPlan;
 use metal2vulkan::bind::VertexAmplification;
 use metal2vulkan::bind::{
-    DrawCall, FragmentTests, HeapPlacement, ImageblockSize, IndexBufferRef, IndirectRef,
-    MeshDispatch, MeshGroups, TessellationFactors, ViewSetup, WriteSource,
+    DrawCall, DrawCommands, FragmentTests, HeapPlacement, ImageblockSize, IndexBufferRef,
+    IndirectRef, MeshDispatch, MeshGroups, TessellationFactors, ViewSetup, WriteSource,
 };
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::device::{DriverFact, FormatUsage, VkFeature};
@@ -612,8 +612,8 @@ struct DrawSettings {
 /// (`render_state.rs`).
 #[derive(Clone)]
 struct DrawState {
-    viewports: Vec<vk::Viewport>,
-    scissors: Vec<vk::Rect2D>,
+    viewports: PerViewport<vk::Viewport>,
+    scissors: PerViewport<vk::Rect2D>,
     fixed: FixedState,
     /// The front and back stencil references.
     stencil_reference: [u32; 2],
@@ -1121,6 +1121,15 @@ pub struct RenderCommandEncoder {
     /// The last draw's variant, plan and specialization under which the bound values' notices
     /// were quiet (`Device::degrade_bound_values`), where it was.
     quiet_bound_values: Option<QuietBoundValues>,
+    /// The last draw's commands, whose lists the next draw's fill again.
+    draw_commands: Option<DrawCommands>,
+    /// The list the last draw's uses were in, emptied, for the next draw's
+    /// (`binding::command_uses_in`).
+    uses_room: Vec<Use<ResourceKey>>,
+    /// The list the last draw's argument samplers were in, emptied (`Device::argument_samplers_into`).
+    argument_samplers_room: Vec<SamplerState>,
+    /// The list the last draw's vertex buffer binds were in, emptied, for the next draw's.
+    vertex_buffers_room: Vec<(u32, vk::Buffer, u64, u64)>,
     /// The views and sampler descriptions its draws' binds made or found (`binding::BindMemo`).
     bind_memo: binding::BindMemo,
     /// What its last draw retained of its own ([`LastRetained`]).
@@ -1138,6 +1147,44 @@ struct LastRetained {
     objects: Option<Arc<VariantObjects>>,
     made: Option<Arc<RawPipeline>>,
     samplers: Vec<Arc<OwnedSampler>>,
+}
+
+/// The vectors a render encoder's draws fill again draw after draw, emptied: an ended encoder
+/// gives them to its device, whose next encoder takes them, so its first draws allocate them no
+/// more than its later ones.
+#[derive(Default)]
+pub(crate) struct DrawRooms {
+    draw_commands: Option<DrawCommands>,
+    uses: Vec<Use<ResourceKey>>,
+    argument_samplers: Vec<SamplerState>,
+    vertex_buffers: Vec<(u32, vk::Buffer, u64, u64)>,
+    bind_memo: binding::BindMemo,
+    bound: Bound,
+}
+
+/// The most [`DrawRooms`] a device keeps: one per encoder encoding at once.
+const KEPT_DRAW_ROOMS: usize = 4;
+
+impl DrawRooms {
+    /// A kept one of `device`'s, or new ones.
+    fn take(device: &crate::device::Device) -> Self {
+        crate::device::lock(&device.shared().draw_rooms)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Keep them for `device`'s next encoder, emptied.
+    fn keep(mut self, device: &crate::device::Device) {
+        self.uses.clear();
+        self.argument_samplers.clear();
+        self.vertex_buffers.clear();
+        self.bind_memo = self.bind_memo.emptied();
+        self.bound = self.bound.emptied();
+        let mut kept = crate::device::lock(&device.shared().draw_rooms);
+        if kept.len() < KEPT_DRAW_ROOMS {
+            kept.push(self);
+        }
+    }
 }
 
 impl LastRetained {
@@ -1179,29 +1226,37 @@ impl LastRetained {
     /// Retain into `core` the samplers a draw's bind named, unless they are the ones the last
     /// draw's named, in order: each by another reference to it, the last first, so they go in
     /// their order (`retained.rs`).
-    fn retain_samplers(&mut self, core: &mut EncoderCore, samplers: Vec<Arc<OwnedSampler>>) {
+    /// Answers the list where it keeps the one it had, which is the same: the next bind fills it.
+    fn retain_samplers(
+        &mut self,
+        core: &mut EncoderCore,
+        samplers: Vec<Arc<OwnedSampler>>,
+    ) -> Option<Vec<Arc<OwnedSampler>>> {
         let same = samplers.len() == self.samplers.len()
             && samplers
                 .iter()
                 .zip(&self.samplers)
                 .all(|(a, b)| Arc::ptr_eq(a, b));
-        if !same {
-            for sampler in samplers.iter().rev() {
-                core.retain_shared(sampler.clone());
-            }
-            self.samplers = samplers;
+        if same {
+            return Some(samplers);
         }
+        for sampler in samplers.iter().rev() {
+            core.retain_shared(sampler.clone());
+        }
+        self.samplers = samplers;
+        None
     }
 }
 
 /// A variant, plan and specialization under which `Device::degrade_bound_values` was quiet: no
 /// clause of a note it tested held. Which hold is a function of the three alone, so a draw of
 /// the same three announces nothing there. The variant and the plan are held, so a pointer seen
-/// again is the same object.
+/// again is the same object. The specialization is the plan's own where `specialization` is
+/// `None` (every draw but a mesh draw of its own key), so a draw keeps no copy of it.
 struct QuietBoundValues {
     variant: Arc<RenderVariant>,
     plan: Arc<BindingPlan>,
-    specialization: SpecializationKey,
+    specialization: Option<SpecializationKey>,
 }
 
 impl QuietBoundValues {
@@ -1214,7 +1269,11 @@ impl QuietBoundValues {
     ) -> bool {
         Arc::ptr_eq(&self.variant, variant)
             && Arc::ptr_eq(&self.plan, plan)
-            && self.specialization == *specialization
+            && self
+                .specialization
+                .as_ref()
+                .unwrap_or(&self.plan.specialization)
+                == specialization
     }
 }
 
@@ -1261,8 +1320,7 @@ impl CommandBuffer {
         let log = match again {
             None => device
                 .shared()
-                .rebinds
-                .any()
+                .logs_calls()
                 .then(|| RenderLog::new(descriptor)),
             Some(_) => None,
         };
@@ -1298,6 +1356,7 @@ impl CommandBuffer {
         render_pass::degrade_depth_clear(device, &layout);
         let extended = ExtendedShadows::of(descriptor, &layout, rate_map.is_some());
         let rerecord = reroute::keeps_whole(device) || extended.keeps_draws();
+        let rooms = DrawRooms::take(device);
         Ok(RenderCommandEncoder {
             core,
             earlier: Vec::new(),
@@ -1318,7 +1377,7 @@ impl CommandBuffer {
                 reformats: Vec::new(),
                 positioned: None,
                 rerecord: rerecord.then(Vec::new),
-                bound: Bound::default(),
+                bound: rooms.bound,
             },
             state: EncoderState::metal_defaults(
                 rate_map
@@ -1386,7 +1445,11 @@ impl CommandBuffer {
             live: Arc::default(),
             log,
             quiet_bound_values: None,
-            bind_memo: binding::BindMemo::default(),
+            draw_commands: rooms.draw_commands,
+            uses_room: rooms.uses,
+            argument_samplers_room: rooms.argument_samplers,
+            vertex_buffers_room: rooms.vertex_buffers,
+            bind_memo: rooms.bind_memo,
             last_retained: LastRetained::default(),
         })
     }
@@ -3019,7 +3082,7 @@ impl RenderCommandEncoder {
         let RenderCommandEncoder {
             mut core,
             mut earlier,
-            current,
+            mut current,
             mut layout,
             passes,
             mut visibility,
@@ -3045,8 +3108,22 @@ impl RenderCommandEncoder {
             extended,
             reload_at,
             log,
+            draw_commands,
+            uses_room,
+            argument_samplers_room,
+            vertex_buffers_room,
+            bind_memo,
             ..
         } = self;
+        DrawRooms {
+            draw_commands,
+            uses: uses_room,
+            argument_samplers: argument_samplers_room,
+            vertex_buffers: vertex_buffers_room,
+            bind_memo,
+            bound: std::mem::take(&mut current.bound),
+        }
+        .keep(core.device());
         earlier.push(current);
         let mut instances = earlier;
         // A color attachment's store action still `Unknown` stores nothing, as plain Metal's
@@ -5837,7 +5914,10 @@ impl RenderCommandEncoder {
         let max = pipeline.base().graphics.max_vertex_amplification_count;
         // The device's sampler states, less those at IDs no set-1 sampler array of the variant
         // holds (`heap_sets::fit_samplers`).
-        let mut argument_samplers = self.core.device().argument_samplers();
+        let mut argument_samplers = std::mem::take(&mut self.argument_samplers_room);
+        self.core
+            .device()
+            .argument_samplers_into(&mut argument_samplers);
         let function_tables = pipeline.function_tables();
         let mut unlisted = None;
         let reads_tile_memory = pipeline.reads_tile_memory();
@@ -5956,8 +6036,8 @@ impl RenderCommandEncoder {
                 return Err(Error::NotImplemented(RuntimeGap::ImageblockMasters));
             }
         }
-        let commands = plan
-            .instantiate_draw(&live.state, &draw)
+        let mut commands = self.draw_commands.take().unwrap_or_else(DrawCommands::empty);
+        plan.instantiate_draw_into(&live.state, &draw, &mut commands)
             .map_err(Error::Bind)?;
         self.reaches_unnamed |= !commands.root_tables.is_empty() || reads_handles(&plan);
         // A mesh draw the binder launches no threadgroup of (as plain Metal draws nothing).
@@ -6394,7 +6474,8 @@ impl RenderCommandEncoder {
             mesh: mesh_work.as_ref().map(mesh::MeshWork::regions),
         };
         let (index, indirect) = (buffers.index.as_ref(), buffers.indirect.as_ref());
-        let mut uses = binding::command_uses(
+        let mut uses = binding::command_uses_in(
+            std::mem::take(&mut self.uses_room),
             call,
             &plan,
             &command,
@@ -6444,7 +6525,8 @@ impl RenderCommandEncoder {
             self.capture_missed();
             return Ok(());
         }
-        let mut vertex_buffers = Vec::with_capacity(plan.vertex_buffers.len());
+        let mut vertex_buffers = std::mem::take(&mut self.vertex_buffers_room);
+        vertex_buffers.clear();
         for bind in &plan.vertex_buffers {
             let table = pass_start.or(Stage::Vertex, &self.vertex);
             let offset = commands
@@ -6498,7 +6580,7 @@ impl RenderCommandEncoder {
         // offsetting bias folded into the compensation (`EncoderState::compensation`).
         let depth = compensation.and_then(|c| c.depth);
         let viewports = match depth {
-            Some(_) => self.state.used_viewports(selects).to_vec(),
+            Some(_) => self.state.used_viewports(selects).iter().copied().collect(),
             None => self
                 .state
                 .draw_viewports(selects, topology, profile, native)?,
@@ -6553,12 +6635,12 @@ impl RenderCommandEncoder {
                                 let [min_depth, max_depth] =
                                     depth.unwrap_or([viewport.min_depth, viewport.max_depth]);
                                 DrawState {
-                                    viewports: vec![vk::Viewport {
+                                    viewports: PerViewport::one(vk::Viewport {
                                         min_depth,
                                         max_depth,
                                         ..viewport
-                                    }],
-                                    scissors: vec![scissor],
+                                    }),
+                                    scissors: PerViewport::one(scissor),
                                     ..draw_state.clone()
                                 }
                             })
@@ -6620,7 +6702,7 @@ impl RenderCommandEncoder {
             self.quiet_bound_values = Some(QuietBoundValues {
                 variant: Arc::clone(&variant),
                 plan: Arc::clone(&plan),
-                specialization: specialization.clone(),
+                specialization: commands.specialization.clone(),
             });
         }
         device.degrade_cross_class(&plan.diagnostics, &formats);
@@ -6669,7 +6751,7 @@ impl RenderCommandEncoder {
             binding::bind(call, &device, &mut state, &plan, &command, &tables, memo)?
         };
         // The draw's push bytes, filled in place.
-        let push = binding::push_writes(commands.push_constants, &bound.holes)?;
+        let push = binding::push_writes(std::mem::take(&mut commands.push_constants), &bound.holes)?;
         // A plan that draws one amplification at a time records the draw once per amplification,
         // in order, each after that amplification's push writes.
         let amplified = commands
@@ -7288,8 +7370,10 @@ impl RenderCommandEncoder {
         {
             self.core.retain_shared(buffer.held());
         }
-        self.last_retained
+        let unkept = self
+            .last_retained
             .retain_samplers(&mut self.core, bound.samplers);
+        self.bind_memo.give_back(writes, bound.holes, unkept);
         if let Some(unlisted) = unlisted {
             heap_sets::degrade_unlisted(&device, unlisted, "a render pipeline state's draws");
             // A host step's draw, which no commit lists again, fails its command buffer.
@@ -7303,7 +7387,16 @@ impl RenderCommandEncoder {
         }
         if capture.is_some() {
             self.capture_uses(uses);
+        } else {
+            self.uses_room = uses.into_room();
         }
+        // The push writes' vectors go back to the commands, which the next draw fills.
+        commands.push_constants = binding::push_room(push);
+        self.draw_commands = Some(commands);
+        // The states go; the list stays for the next draw's.
+        argument_samplers.clear();
+        self.argument_samplers_room = argument_samplers;
+        self.vertex_buffers_room = vertex_buffers;
         Ok(())
     }
 
@@ -7599,8 +7692,8 @@ impl RenderCommandEncoder {
                 &mut state.depth_clamp_range,
                 settings.written_clamp.map(|w| w.range),
             );
-            reshape.field(&mut state.zeroed_colors, settings.zeroed_colors.clone());
-            reshape.field(&mut state.dropped_colors, settings.dropped_colors.clone());
+            reshape.field_from(&mut state.zeroed_colors, &settings.zeroed_colors);
+            reshape.field_from(&mut state.dropped_colors, &settings.dropped_colors);
             reshape.field(&mut state.interlocked_colors, interlocked.clone());
             reshape.field(&mut state.extended_shadows, shadows.clone());
             let depth_stencil = match &settings.failing_state {
@@ -7788,6 +7881,11 @@ impl Recording<'_> {
     /// is live until the command buffer completes, and `bound` is the record of what the draws
     /// recorded into it bound (each recorded through it).
     unsafe fn record(&self, bound: &mut Bound) -> u64 {
+        // A draw whose pipeline could not be created (the compile was refused) has a null pipeline; binding it crashes the driver
+        // (int-170: tu_CmdBindPipeline in the render server). The draw is dropped instead, and nothing is recorded for it.
+        if self.pipeline == vk::Pipeline::null() {
+            return 0;
+        }
         let (raw, cb) = (self.raw, self.command_buffer);
         let dynamic = |state| self.dynamic.contains(&state);
         bound.follow(cb);

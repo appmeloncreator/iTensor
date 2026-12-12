@@ -593,12 +593,23 @@ fn unsupported_versions_and_library_kinds() {
     b.version = (1, 2);
     assert!(parse(&b.build()).is_ok());
     let mut b = sample();
-    b.file_type = 1;
+    b.file_type = 3;
     match parse(&b.build()).unwrap_err() {
         Error::Unsupported(Unsupported {
-            feature: Feature::LibraryKind(1),
+            feature: Feature::LibraryKind(3),
             ..
         }) => {}
+        other => panic!("{other:?}"),
+    }
+    // A Core Image kernel library (`file_type` 1): Metal loads it and names none of its `TYPE` 5
+    // kernels (macOS 27.0.1, ci_stdlib.metallib); a function of another type stays listed.
+    let mut b = sample();
+    b.file_type = 1;
+    for f in &mut b.functions {
+        f.type_code = 5;
+    }
+    match parse(&b.build()).unwrap() {
+        Library::Metallib(m) => assert!(m.functions.is_empty(), "{:?}", m.functions),
         other => panic!("{other:?}"),
     }
 }

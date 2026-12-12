@@ -51,6 +51,7 @@ use super::command_buffer::{NotedTable, State};
 use super::error::{internal, Error, RuntimeGap};
 use super::function_table::{self, TableSnapshot, VisibleFunctionTable};
 use super::heap_sets::{Keeper, TextureTable, HEAP_SET};
+use super::key_hash::KeyMap;
 use super::render_pass::{PassLayout, Target};
 use super::render_target;
 use super::residency::{Residency, Used};
@@ -69,7 +70,7 @@ use metal2vulkan::bind::{
 };
 use metal2vulkan::metal::sampler::OpaqueBlackBorder;
 use metal2vulkan::pipeline::{HandleClass, SlotClass, SlotRef, Stage, StorageAttachmentView};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -454,8 +455,17 @@ pub(super) fn bind(
     tables: &Tables<'_>,
     mut memo: Option<&mut BindMemo>,
 ) -> Result<Bound, Error> {
-    let mut writes = Vec::with_capacity(plan.descriptors.len());
-    let mut samplers = Vec::new();
+    // The vectors a memo keeps from the last bind, emptied.
+    let (mut writes, mut holes, mut samplers, mut roots) = match memo.as_deref_mut() {
+        Some(memo) => (
+            std::mem::take(&mut memo.writes),
+            std::mem::take(&mut memo.holes),
+            std::mem::take(&mut memo.bound_samplers),
+            std::mem::take(&mut memo.roots),
+        ),
+        None => Default::default(),
+    };
+    writes.reserve(plan.descriptors.len());
     // The sampler tables, whose regions the command buffer writes again as it commits.
     let sampler_keys = plan.sampler_tables();
     let mut sampler_tables = Vec::with_capacity(sampler_keys.len());
@@ -533,11 +543,11 @@ pub(super) fn bind(
             held,
         });
     }
-    let mut roots = Vec::with_capacity(command.root_tables.len());
+    roots.clear();
     for &(stages, table) in &command.root_tables {
         roots.push((stages, root_table(device, state, table)?));
     }
-    let mut holes = Vec::with_capacity(command.push_holes.len());
+    holes.reserve(command.push_holes.len());
     for hole in command.push_holes {
         holes.push(match *hole {
             PushHole::RootTableAddress { stages, offset } => Hole {
@@ -587,6 +597,9 @@ pub(super) fn bind(
                     .ok_or_else(|| internal("a capture index hole without capture indices"))?,
             },
         });
+    }
+    if let Some(memo) = memo {
+        memo.roots = roots;
     }
     Ok(Bound {
         writes,
@@ -757,6 +770,17 @@ pub(super) fn push_writes(
     Ok(filled)
 }
 
+/// `push_writes`'s writes, given back as the plan's: the next draw's instantiation fills their
+/// vectors again instead of allocating its own.
+pub(super) fn push_room(push: Vec<PushWrite>) -> Vec<PushConstantWrite> {
+    push.into_iter()
+        .map(|(stages, offset, bytes)| {
+            let stages = metal2vulkan::vk::ShaderStageFlags::from_raw(stages.as_raw());
+            PushConstantWrite::new(stages, offset, bytes)
+        })
+        .collect()
+}
+
 /// The descriptor writes [`write_sets`] hands the driver in one call: their infos sit on the stack.
 const WRITES_AT_ONCE: usize = 16;
 
@@ -876,8 +900,46 @@ const KEPT_VIEWS: usize = 256;
 pub(super) struct BindMemo {
     /// The views epoch the views were kept under.
     epoch: u64,
-    views: HashMap<ViewKey, vk::ImageView>,
+    views: KeyMap<ViewKey, vk::ImageView>,
     samplers: Vec<KeptSampler>,
+    /// The vectors of the last bind's [`Bound`] its consumer gave back ([`BindMemo::give_back`])
+    /// and its root table addresses, emptied: the next bind fills them.
+    writes: Vec<Write>,
+    holes: Vec<Hole>,
+    bound_samplers: Vec<Arc<OwnedSampler>>,
+    roots: Vec<(metal2vulkan::vk::ShaderStageFlags, u64)>,
+}
+
+impl BindMemo {
+    /// The memo with nothing kept but its vectors' room: what an ended encoder hands the next
+    /// (`render::DrawRooms`), holding no texture of its views.
+    pub(super) fn emptied(mut self) -> Self {
+        self.views.clear();
+        self.samplers.clear();
+        self.writes.clear();
+        self.holes.clear();
+        self.bound_samplers.clear();
+        self.roots.clear();
+        self
+    }
+
+    /// Keep the vectors of a [`Bound`] its consumer is done with for the next bind; samplers
+    /// where the consumer did not keep them.
+    pub(super) fn give_back(
+        &mut self,
+        mut writes: Vec<Write>,
+        mut holes: Vec<Hole>,
+        samplers: Option<Vec<Arc<OwnedSampler>>>,
+    ) {
+        writes.clear();
+        holes.clear();
+        self.writes = writes;
+        self.holes = holes;
+        if let Some(mut samplers) = samplers {
+            samplers.clear();
+            self.bound_samplers = samplers;
+        }
+    }
 }
 
 /// What a view a bind made or found is a function of ([`BindMemo`]): a binding of the texture as
@@ -1457,7 +1519,24 @@ pub(super) fn command_uses(
     index: Option<(&Buffer, u64)>,
     indirect: Option<(&Buffer, u64)>,
 ) -> Result<CommandUses, Error> {
-    let mut uses = Vec::new();
+    command_uses_in(Vec::new(), call, plan, command, tables, index, indirect)
+}
+
+/// [`command_uses`], its uses listed in `room` (emptied first): a list an earlier command's
+/// uses were in ([`CommandUses::into_room`]).
+pub(super) fn command_uses_in(
+    mut room: Vec<Use<ResourceKey>>,
+    call: &'static str,
+    plan: &BindingPlan,
+    command: &Command<'_>,
+    tables: &Tables<'_>,
+    index: Option<(&Buffer, u64)>,
+    indirect: Option<(&Buffer, u64)>,
+) -> Result<CommandUses, Error> {
+    // At most one use for each resource use of the plan and the command.
+    room.clear();
+    room.reserve(plan.uses.len() + command.uses.len());
+    let mut uses = room;
     // The keys of the buffers made resident the command reaches through the resident set, by
     // address; every other use names its resource (a descriptor, a root table's static, a view).
     // Those it names are gathered once it reaches one so: until then each use names its key.
@@ -1624,6 +1703,13 @@ impl CommandUses {
     /// The keys the command reaches through the resident set alone.
     pub(super) fn resident(&self) -> &BTreeSet<ResourceKey> {
         &self.resident
+    }
+
+    /// The list the uses were in, emptied, for a later command's ([`command_uses_in`]).
+    pub(super) fn into_room(self) -> Vec<Use<ResourceKey>> {
+        let mut uses = self.uses;
+        uses.clear();
+        uses
     }
 }
 

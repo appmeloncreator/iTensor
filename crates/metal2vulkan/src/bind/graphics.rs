@@ -233,9 +233,9 @@ use std::collections::BTreeMap;
 
 use crate::bind::heap::{planner, HeapPlanner};
 use crate::bind::instantiate::{
-    bind_buffers, descriptor_range, put, slot_field, BufferExtent, BufferRange, DescriptorBytes,
-    DescriptorRange, IndexBufferRef, IndirectRef, PushConstantWrite, PushHole, RangeError,
-    RootTable,
+    bind_buffers_in, descriptor_range, put, slot_field, BoundBuffers, BufferExtent, BufferRange,
+    DescriptorBytes, DescriptorRange, FieldBytes, IndexBufferRef, IndirectRef, PushConstantWrite,
+    PushHole, RangeError, RootTable,
 };
 use crate::bind::neutral::{zero_buffer_bytes, NeutralResource};
 use crate::bind::plan::compute::{internal, not_implemented, spec_key, tile_memory};
@@ -2209,6 +2209,21 @@ impl BindingPlan {
         state: &BindState,
         draw: &DrawCall,
     ) -> Result<DrawCommands, BindError> {
+        let mut out = DrawCommands::empty();
+        self.instantiate_draw_into(state, draw, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`instantiate_draw`](Self::instantiate_draw) into `out`, whose vectors this draw's commands
+    /// take (emptied first): a consumer that keeps one `DrawCommands` from draw to draw fills it
+    /// without allocating them again. On a refusal nothing `out` holds is a draw's to record: the
+    /// next call fills it again.
+    pub fn instantiate_draw_into(
+        &self,
+        state: &BindState,
+        draw: &DrawCall,
+        out: &mut DrawCommands,
+    ) -> Result<(), BindError> {
         let t = self
             .graphics
             .as_ref()
@@ -2230,8 +2245,43 @@ impl BindingPlan {
                 });
             }
         }
-        instantiate(t, state, draw)
+        instantiate_into(t, state, draw, out)
     }
+}
+
+impl DrawCommands {
+    /// No draw's commands, every vector empty: what [`BindingPlan::instantiate_draw_into`] fills.
+    pub fn empty() -> DrawCommands {
+        DrawCommands {
+            push_constants: Vec::new(),
+            descriptor_bytes: Vec::new(),
+            buffer_offsets: Vec::new(),
+            draw: vk::DrawCommand::Draw {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect_needs_arguments: false,
+            extents: Vec::new(),
+            push_holes: Vec::new(),
+            descriptor_ranges: Vec::new(),
+            root_tables: Vec::new(),
+            vertex_strides: Vec::new(),
+            uses: Vec::new(),
+            index_overrun: None,
+            index_bounds_pass: false,
+            amplifications: Vec::new(),
+            specialization: None,
+            mesh_dispatch: None,
+        }
+    }
+}
+
+/// `v`, emptied: its room kept for the draw that takes it.
+fn emptied<T>(mut v: Vec<T>) -> Vec<T> {
+    v.clear();
+    v
 }
 
 /// The Vulkan draw of a Metal draw, and the base vertex and first instance the
@@ -3272,11 +3322,31 @@ fn capture_draw(
     }
 }
 
+#[cfg(test)]
 fn instantiate(
     t: &GraphicsTemplate,
     state: &BindState,
     draw: &DrawCall,
 ) -> Result<DrawCommands, BindError> {
+    let mut out = DrawCommands::empty();
+    instantiate_into(t, state, draw, &mut out)?;
+    Ok(out)
+}
+
+thread_local! {
+    /// The residual and root entry vectors of this thread's last draw's bound buffers, emptied by
+    /// the next, which fills them: no draw's [`DrawCommands`] holds them.
+    static BOUND_ROOM: std::cell::Cell<BoundBuffers> = std::cell::Cell::new(BoundBuffers::default());
+}
+
+fn instantiate_into(
+    t: &GraphicsTemplate,
+    state: &BindState,
+    draw: &DrawCall,
+    out: &mut DrawCommands,
+) -> Result<(), BindError> {
+    // The vectors `out` held, which this draw's commands take, emptied.
+    let mut kept = std::mem::replace(out, DrawCommands::empty());
     let overrun = index_overrun(t.robust_index_fetch, draw);
     let (command, base) = vk_draw(draw, overrun);
     let capture = match t.capture {
@@ -3295,7 +3365,16 @@ fn instantiate(
         }
     };
     let command = mesh.as_ref().map_or(command, |m| m.command);
-    let bound = bind_buffers(&t.buffers, state)?;
+    let room = BOUND_ROOM.take();
+    let bound = bind_buffers_in(
+        &t.buffers,
+        state,
+        BoundBuffers {
+            descriptor_ranges: kept.descriptor_ranges,
+            extents: kept.extents,
+            ..room
+        },
+    )?;
     let mut descriptor_ranges = bound.descriptor_ranges;
     descriptor_ranges.extend(crate::bind::instantiate::texel_ranges(&t.resources, state)?);
     let tables = crate::bind::heap::table_bytes(&t.resources, state)?;
@@ -3309,24 +3388,40 @@ fn instantiate(
     };
     let vertex = state.stages.get(&Stage::Vertex);
 
-    let mut push_constants = Vec::new();
-    let mut descriptor_bytes = Vec::new();
-    let mut push_holes = Vec::new();
-    let mut root_tables = Vec::new();
+    // The last draw's push and table writes, whose byte vectors this draw's stages take (a plan's
+    // stages write the same ranges, so the room is the same): a draw allocates them once.
+    let mut push_constants = std::mem::take(&mut kept.push_constants);
+    let mut descriptor_bytes = std::mem::take(&mut kept.descriptor_bytes);
+    let mut push_holes = emptied(kept.push_holes);
+    let mut root_tables = emptied(kept.root_tables);
     let mut reads_base = false;
+    // The writes made so far: the stages with push fields, and those with a table.
+    let (mut pushes, mut tables_written) = (0usize, 0usize);
     for st in &t.stages {
         let (push_start, push_size) = st.push_range.unwrap_or((0, 0));
-        let mut push = vec![0u8; push_size as usize];
-        let mut table = vec![
-            0u8;
+        // Only a stage that writes them takes a slot's vector: one without would leave the next
+        // stage's slot emptied.
+        let mut push = match push_constants.get_mut(pushes) {
+            Some(write) if push_size > 0 => std::mem::take(&mut write.bytes),
+            _ => Vec::new(),
+        };
+        push.clear();
+        push.resize(push_size as usize, 0);
+        let mut table = match descriptor_bytes.get_mut(tables_written) {
+            Some(write) if st.table.is_some() => std::mem::take(&mut write.bytes),
+            _ => Vec::new(),
+        };
+        table.clear();
+        table.resize(
             if st.table.is_some() {
                 st.table_size as usize
             } else {
                 0
-            }
-        ];
+            },
+            0,
+        );
         for f in &st.fields {
-            let bytes: Vec<u8> = match f.field {
+            let bytes: FieldBytes = match f.field {
                 PushField::RootTableAddress
                 | PushField::ExecutionStatusAddress
                 | PushField::CaptureAddress
@@ -3355,27 +3450,27 @@ fn instantiate(
                     let Some(shadow) = &t.shadow_stencil else {
                         return Err(internal("a stencil state without its shader-side stencil"));
                     };
-                    shadow_stencil_words(shadow, state)?
+                    shadow_stencil_words(shadow, state)?.into()
                 }
                 PushField::ShaderTestsState => {
                     if t.shader_tests.is_none() {
                         return Err(internal("a depth state without its in-shader depth test"));
                     }
-                    shader_tests_words(state)
+                    shader_tests_words(state).into()
                 }
                 PushField::ShaderStencilState => {
                     if t.shader_tests.is_none() {
                         return Err(internal("a stencil state without its in-shader tests"));
                     }
-                    shader_stencil_words(state)
+                    shader_stencil_words(state).into()
                 }
                 PushField::DispatchRegion => match mesh.as_ref().and_then(|m| m.region(st.stage)) {
-                    Some(region) => region.to_vec(),
+                    Some(region) => FieldBytes::of(&region),
                     None => return Err(internal("a dispatch region outside a mesh draw")),
                 },
-                PushField::ViewportCount => state.viewport_count.to_le_bytes().to_vec(),
+                PushField::ViewportCount => FieldBytes::of(&state.viewport_count.to_le_bytes()),
                 PushField::RenderTargetArrayLength => {
-                    state.render_target_array_length.to_le_bytes().to_vec()
+                    FieldBytes::of(&state.render_target_array_length.to_le_bytes())
                 }
                 // The identity where the state holds none: a plan states its variant, so
                 // instantiation under another shape asks for the other one first.
@@ -3392,11 +3487,12 @@ fn instantiate(
                     .flat_map(|v| v.to_le_bytes())
                     .collect(),
                 // No viewport mirrored where the state holds none.
-                PushField::ViewportMirrors => state
-                    .viewport_compensation
-                    .map_or(0, |c| c.mirrors)
-                    .to_le_bytes()
-                    .to_vec(),
+                PushField::ViewportMirrors => FieldBytes::of(
+                    &state
+                        .viewport_compensation
+                        .map_or(0, |c| c.mirrors)
+                        .to_le_bytes(),
+                ),
                 // No vertex's depth clamped where the state holds none.
                 PushField::VertexDepthClamp => state
                     .viewport_compensation
@@ -3411,11 +3507,11 @@ fn instantiate(
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
                     .collect(),
-                PushField::StorageKeptChannels => t.storage_kept.to_le_bytes().to_vec(),
+                PushField::StorageKeptChannels => FieldBytes::of(&t.storage_kept.to_le_bytes()),
                 // The attachment's rule word, as link derived it from the pipeline's attachment.
                 PushField::ColorWriteRule(color) => {
                     match t.color_write_rules.iter().find(|(c, _)| *c == color) {
-                        Some((_, word)) => word.to_le_bytes().to_vec(),
+                        Some((_, word)) => FieldBytes::of(&word.to_le_bytes()),
                         None => return Err(internal("a color write rule link gave no word")),
                     }
                 }
@@ -3437,16 +3533,12 @@ fn instantiate(
                 // The first amplification's; `amplifications` writes each before its draw.
                 PushField::AmplificationId
                 | PushField::AmplificationLayerOffset
-                | PushField::AmplificationViewportOffset => {
-                    amplification_word(f.field, 0, &t.amplifications)?
-                        .to_le_bytes()
-                        .to_vec()
-                }
+                | PushField::AmplificationViewportOffset => FieldBytes::of(
+                    &amplification_word(f.field, 0, &t.amplifications)?.to_le_bytes(),
+                ),
                 PushField::BaseVertexInstance => {
                     reads_base = true;
-                    let mut b = base[0].to_le_bytes().to_vec();
-                    b.extend_from_slice(&base[1].to_le_bytes());
-                    b
+                    base.iter().flat_map(|b| b.to_le_bytes()).collect()
                 }
                 PushField::VertexBufferStride(layout) => {
                     let fixed = t.pulled_strides.iter().find(|(l, _)| *l == layout);
@@ -3471,7 +3563,7 @@ fn instantiate(
                             )))
                         }
                     };
-                    stride.to_le_bytes().to_vec()
+                    FieldBytes::of(&stride.to_le_bytes())
                 }
                 field => slot_field(field, &bound.residuals, &t.resources, state)
                     .ok_or_else(|| internal(format!("a render push field {field:?}")))?,
@@ -3488,25 +3580,43 @@ fn instantiate(
             root_tables.push((st.flags, stage_root_table(&statics, first, resident)));
         }
         if push_size > 0 {
-            push_constants.push(PushConstantWrite {
+            let write = PushConstantWrite {
                 stages: st.flags,
                 offset: push_start,
                 bytes: push,
-            });
+            };
+            match push_constants.get_mut(pushes) {
+                Some(slot) => *slot = write,
+                None => push_constants.push(write),
+            }
+            pushes += 1;
         }
         if let Some((set, binding)) = st.table {
-            descriptor_bytes.push(DescriptorBytes {
+            let write = DescriptorBytes {
                 set,
                 binding,
                 bytes: table,
-            });
+            };
+            match descriptor_bytes.get_mut(tables_written) {
+                Some(slot) => *slot = write,
+                None => descriptor_bytes.push(write),
+            }
+            tables_written += 1;
         }
     }
+    // The last draw's writes this one has fewer of: their vectors' room is not kept.
+    push_constants.truncate(pushes);
+    descriptor_bytes.truncate(tables_written);
+    BOUND_ROOM.set(BoundBuffers {
+        residuals: bound.residuals,
+        statics: bound.statics,
+        ..BoundBuffers::default()
+    });
 
     // Vertex buffers: offsets, per-bind strides, the address rules, and the bytes the draw's
     // vertex and instance ranges fetch.
-    let mut buffer_offsets = Vec::new();
-    let mut vertex_strides = Vec::new();
+    let mut buffer_offsets = emptied(kept.buffer_offsets);
+    let mut vertex_strides = emptied(kept.vertex_strides);
     for vb in &t.vertex_buffers {
         match vertex.and_then(|v| v.buffers.get(&vb.slot.index)) {
             Some(&BoundBuffer::Buffer {
@@ -3598,7 +3708,7 @@ fn instantiate(
         Some(m) => (m.dispatch, Some(m.specialization)),
         None => (None, None),
     };
-    Ok(DrawCommands {
+    *out = DrawCommands {
         push_constants,
         descriptor_bytes,
         buffer_offsets,
@@ -3613,10 +3723,11 @@ fn instantiate(
         uses: {
             // The indexed capture form reads its indices in the vertex stage, by address, and
             // binds no index buffer.
-            let mut uses = match capture.as_ref().and_then(|c| c.indices) {
-                Some(indices) => vec![indices],
-                None => draw_uses(draw, overrun, t.tessellation.as_ref()),
-            };
+            let mut uses = emptied(kept.uses);
+            match capture.as_ref().and_then(|c| c.indices) {
+                Some(indices) => uses.push(indices),
+                None => draw_uses_into(draw, overrun, t.tessellation.as_ref(), &mut uses),
+            }
             // A mesh draw that reads its arguments reads 12 bytes; an emulated one's scan reads
             // them in the compute stage.
             if let vk::DrawCommand::DrawMeshTasksIndirect { .. } = command {
@@ -3640,7 +3751,8 @@ fn instantiate(
         amplifications,
         mesh_dispatch,
         specialization,
-    })
+    };
+    Ok(())
 }
 
 /// The `u32` of amplification push field `field` for amplification `a` of a plan drawing
@@ -3893,12 +4005,25 @@ fn indirect_use(len: u64) -> ResourceUse {
 /// control-point index offset, and argument offset. A direct draw whose indices run past the buffer
 /// (`overrun`) reads the bytes from the index offset to [`IndexBufferRef::fetch_end`] when it is
 /// `Robust`, and only the indices it draws when it is `Clamped` (none, from offset 0, when it draws
-/// none).
+/// none). [`draw_uses_into`] appends them to a list.
+#[cfg(test)]
 fn draw_uses(
     draw: &DrawCall,
     overrun: Option<IndexOverrun>,
     factors: Option<&FactorTemplate>,
 ) -> Vec<ResourceUse> {
+    let mut uses = Vec::new();
+    draw_uses_into(draw, overrun, factors, &mut uses);
+    uses
+}
+
+/// [`draw_uses`], appended to `uses`.
+fn draw_uses_into(
+    draw: &DrawCall,
+    overrun: Option<IndexOverrun>,
+    factors: Option<&FactorTemplate>,
+    uses: &mut Vec<ResourceUse>,
+) {
     let index = |range| ResourceUse {
         resource: UseTarget::IndexBuffer,
         access: AccessSet::READ,
@@ -3914,7 +4039,6 @@ fn draw_uses(
         stages: vk::PipelineStageFlags2::TESSELLATION_CONTROL_SHADER,
         range,
     };
-    let mut uses = Vec::new();
     if let DrawCall::Patches {
         patch_index: Some(_),
         ..
@@ -3961,21 +4085,22 @@ fn draw_uses(
         };
         uses.push(control(UseTarget::ControlPointIndices, range));
     }
-    uses.extend(match *draw {
+    // At most two, in place: a draw's own uses allocate nothing past `uses`.
+    let own: [Option<ResourceUse>; 2] = match *draw {
         // A mesh draw's arguments are its pipeline's to decide (`instantiate`).
         DrawCall::Primitives { .. }
         | DrawCall::Patches { .. }
         | DrawCall::MeshThreadgroups { .. }
         | DrawCall::MeshThreads { .. }
-        | DrawCall::MeshThreadgroupsIndirect { .. } => Vec::new(),
+        | DrawCall::MeshThreadgroupsIndirect { .. } => [None, None],
         DrawCall::Indexed {
             index_type,
             index_buffer,
             index_count,
             index_offset,
             ..
-        } => vec![index(index_bytes(index_type).map(|size| {
-            ByteRange {
+        } => [
+            Some(index(index_bytes(index_type).map(|size| ByteRange {
                 offset: 0,
                 len: match overrun {
                     None => u64::from(index_count) * size,
@@ -3986,16 +4111,17 @@ fn draw_uses(
                         u64::from(index_count.saturating_sub(past_end)) * size
                     }
                 },
-            }
-        }))],
+            }))),
+            None,
+        ],
         DrawCall::Indirect { indexed: None, .. } | DrawCall::PatchesIndirect { .. } => {
-            vec![indirect_use(16)]
+            [Some(indirect_use(16)), None]
         }
         DrawCall::Indirect {
             indexed: Some(_), ..
-        } => vec![index(None), indirect_use(20)],
-    });
-    uses
+        } => [Some(index(None)), Some(indirect_use(20))],
+    };
+    uses.extend(own.into_iter().flatten());
 }
 
 /// Bytes of one index of `ty`, when it is a fixed-size index type.

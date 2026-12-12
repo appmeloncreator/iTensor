@@ -179,7 +179,6 @@ use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
 use metal2vulkan::vk::{
     Format, FormatFeatureFlags2, ImageAspectFlags, ImageUsageFlags, SampleCountFlags,
 };
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1290,6 +1289,11 @@ impl Device {
             }
             size_and_align = metal;
         }
+        // Metal's size is a multiple of its alignment, so a heap sized as the sum of its textures'
+        // sizes holds them in any order. Where the device's image needs a coarser alignment than
+        // Metal's model (Turnip: 4 KiB against Metal's 128 bytes), the size grows to a multiple of
+        // it too: otherwise each texture placed after one pads past what the heap was sized for.
+        size_and_align.size = size_and_align.size.next_multiple_of(size_and_align.align.max(1));
         check_heap_base(size_and_align.align)?;
         // The size answered is the optimized texture's where the driver keeps the layout.
         self.degrade_optimized_layout(descriptor, &layout);
@@ -2089,7 +2093,7 @@ impl Device {
             options: binding.options,
             allow_gpu_optimized_contents: binding.allow_gpu_optimized_contents,
             identity: binding.identity,
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(Default::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -2125,7 +2129,7 @@ impl Device {
             options: binding.options,
             allow_gpu_optimized_contents: binding.allow_gpu_optimized_contents,
             identity: binding.identity,
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(Default::default()),
             twin: None,
             decoded: None,
             form: Default::default(),

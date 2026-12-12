@@ -57,6 +57,7 @@
 //!   blits of textures over buffers, are refused `NotImplemented`.
 
 use super::address::{ObjectsToken, RangeToken};
+use super::key_hash::KeyMap;
 use super::address_map::AddressModeMap;
 use super::attachment_stand_in::KeptBacking;
 use super::attributes::PurgeableState;
@@ -83,8 +84,8 @@ use super::image_plan::{
     ImagePlan, ImageRefusal,
 };
 use super::linear_plan::{
-    aliases, check_linear_limits, holding, linear_lack, BufferLayout, Holds, LinearImage,
-    LinearLack,
+    aliases, check_linear_limits, holding, linear_lack, tile_store_fits, BufferLayout, Holds,
+    LinearImage, LinearLack,
 };
 use super::memory::{MemoryClass, Placement};
 use super::metal_texture::{self, MetalOver};
@@ -121,7 +122,7 @@ use first_move::{FirstMove, Fresh, Pattern, Patterned, TexelCopy, PATTERN_BYTES}
 use heap_tiled::{FreshDepth, FreshPattern};
 use metal2vulkan::bind::{ImageViewDesc, TextureFacts};
 use metal2vulkan::device::{
-    DeviceDescription, DeviceProfile, DriverFact, FormatSupport, VkFeature,
+    DeviceDescription, DeviceProfile, DriverFact, FormatSupport, PaddedReadsPolicy, VkFeature,
 };
 use metal2vulkan::error::{
     Capability, Feature, LinearNeed, RuntimeDriverDefect, SparseNeed, Unsupported,
@@ -452,7 +453,7 @@ struct Image {
     identity: Identity,
     /// The `VkImageView`s bindings of the image's textures needed (`binding_view.rs`), made at
     /// their first bind. A finite set per image: its view types, formats and level ranges.
-    views: Mutex<HashMap<VkView, vk::ImageView>>,
+    views: Mutex<KeyMap<VkView, vk::ImageView>>,
     /// The image's depth twin: a `D32_SFLOAT` image of the same texels, which the views a
     /// comparison reads present, for an `R32_SFLOAT` image holding a `Depth32Float` texture.
     twin: Option<Box<Image>>,
@@ -1642,7 +1643,7 @@ impl Device {
             options: ResourceOptions::new(StorageMode::Private, cache, hazard),
             allow_gpu_optimized_contents: allow,
             identity: Identity::new(hazard, false),
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -1765,7 +1766,7 @@ impl Device {
             options: ResourceOptions::new(StorageMode::Private, cache, hazard),
             allow_gpu_optimized_contents,
             identity: Identity::new(hazard, false),
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -1961,7 +1962,14 @@ impl Device {
         })?;
         // What an image over the texels may hold beside them: the bytes between padded rows too
         // where the texture only reads, by the policy (`linear_plan::holding`); else why none may.
-        let policy = self.compile_device().policy().padded_reads;
+        let mut policy = self.compile_device().policy().padded_reads;
+        // A written texture's tile stores may reach past its rows (`linear_plan::tile_store_fits`):
+        // where they would leave the row gaps or the buffer, only a texture that reads aliases.
+        if policy == PaddedReadsPolicy::AliasWrites
+            && !tile_store_fits(&texels.layout, u64::from(layout.extent[0]), texels.buffer.length())
+        {
+            policy = PaddedReadsPolicy::Alias;
+        }
         let holds = holding(&texels.layout, usage, policy);
         // Over bytes detached from their pages (`detach.rs`) no image aliases them: the texture
         // is their shadow, which presents a stand-in until they lie in pages again.
@@ -2324,7 +2332,7 @@ impl Device {
                 tracked: texels.tracked(),
                 ..texels.buffer.identity()
             },
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -2412,7 +2420,7 @@ impl Device {
                 tracked: texels.tracked(),
                 ..texels.buffer.identity()
             },
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -2548,7 +2556,7 @@ impl Device {
             options,
             allow_gpu_optimized_contents,
             identity,
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),
@@ -3282,7 +3290,8 @@ impl Device {
     /// its storage mode: a heap texture's in memory of its own where its bytes in the heap are no
     /// layout of its texels (`texture/heap.rs`, `AliasRoute::Lossless`), as a heap's textures hold
     /// what their bytes held; and the shadow of a texture over a buffer whose copy in writes every
-    /// texel of every aspect before any command reads it (`storage_over_buffer`).
+    /// texel of every aspect before any command reads it (`storage_over_buffer`, and a two-plane
+    /// texture's over a surface's planes, `texture/surface_two_planes.rs`).
     fn new_image_as_it_lies(
         &self,
         plan: ImagePlan,
@@ -3375,7 +3384,7 @@ impl Device {
             options: descriptor.resource_options,
             allow_gpu_optimized_contents: descriptor.allow_gpu_optimized_contents,
             identity,
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(KeyMap::default()),
             twin: None,
             decoded: None,
             form: Default::default(),

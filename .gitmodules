@@ -1,0 +1,3 @@
+[submodule "third_party/hakios-devices-akita"]
+	path = third_party/hakios-devices-akita
+	url = https://github.com/Martinvlba/hakios-devices-akita

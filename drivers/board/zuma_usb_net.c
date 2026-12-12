@@ -1034,6 +1034,9 @@ zr_boot(void)
 	printf("rtc: calendar set from the PMIC's clock: %lld (was %lu)\n", (long long)epoch, (unsigned long)sec);
 }
 
+static bool zd_bl_send(uint32_t raw);
+extern void hakios_backlight_set_hook(bool (*send)(uint32_t raw), uint32_t raw_min, uint32_t raw_max, uint32_t raw_restore);
+
 void
 hakios_zuma_usb_net_init(void)
 {
@@ -1044,6 +1047,7 @@ hakios_zuma_usb_net_init(void)
 
 	hakios_zuma_battery_init();     /* (boot-arg zbatt=1; started here, as this file is caiman's) */
 	zr_boot();
+	hakios_backlight_set_hook(zd_bl_send, 176, 3271, 1209);  /* (used only with bl_backend=hook) */
 	hakios_halt_restart_hook = zu_halt_restart;    /* (caiman's, as this file is) */
 	hakios_reboot_begin_hook = zu_reboot_begin;
 	if (!PE_parse_boot_argn("usbnet", &enabled, sizeof(enabled)) || enabled == 0) {
@@ -1406,7 +1410,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, cpufreq_req, CTLTYPE_INT | CTLFLAG_RW | CTLF
 /*
  * The CPU governor (kern.hakios.cpugov, on from rc.jobs through `hkreboot clocks`): every 100 ms, how busy each of our cores was
  * (ml_cpu_idle_time), and per cluster the busiest core decides: 70 % or more, the cluster goes straight to the top of its ladder (the UI
- * wants it now); under 30 % for half a second, one step down. The ladders are rows ACPM takes (it picks the voltage); their tops are the
+ * wants it now); 40 % or more, one step up; under 20 % for a second, one step down. The ladders are rows ACPM takes (it picks the voltage); their tops are the
  * moderate clocks of before, held under zu_gov_cap (the temperature's limit, below) until something watches the heat.
  * Cores: 1-3 are A520 (cluster CPUCL0, core 0 is the loader's), 4-6 A720 (CPUCL1), 7 the X4 (CPUCL2).
  */
@@ -1524,15 +1528,25 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 				zu_gov_set(cl, zu_gov_cap[cl]);
 				continue;
 			}
+			/*
+			 * 70 % or more: the top at once. 40 % or more: one step up every 100 ms (2026-12-12: with only the 70 % jump, a cluster
+			 * that a quiet moment had stepped down to the bottom stayed there at 50-65 % busy -- 600 and 700 MHz under the UI after
+			 * 20 minutes, the phone "slower the longer it is on"). Under 20 % for a second: one step down.
+			 */
 			if (busiest[cl] >= 70) {
 				zu_gov_quiet[cl] = 0;
 				zu_gov_set(cl, zu_gov_cap[cl]);
-			} else if (busiest[cl] < 30 && ++zu_gov_quiet[cl] >= 5) {
+			} else if (busiest[cl] >= 40) {
+				zu_gov_quiet[cl] = 0;
+				if (zu_gov_level[cl] < zu_gov_cap[cl]) {
+					zu_gov_set(cl, zu_gov_level[cl] + 1);
+				}
+			} else if (busiest[cl] < 20 && ++zu_gov_quiet[cl] >= 10) {
 				zu_gov_quiet[cl] = 0;
 				if (zu_gov_level[cl] > 0 && zu_gov_level[cl] < ZU_GOV_LEVELS) {
 					zu_gov_set(cl, zu_gov_level[cl] - 1);
 				}
-			} else if (busiest[cl] >= 30) {
+			} else if (busiest[cl] >= 20) {
 				zu_gov_quiet[cl] = 0;
 			}
 			if (zu_gov_level[cl] > zu_gov_cap[cl]) {
@@ -1880,6 +1894,48 @@ zd_panel_120(void)
 	lck_mtx_unlock(&zd_lock);
 	printf("dsi: %s\n", zd_last);
 	return e;
+}
+
+/*
+ * The panel's brightness for drivers/board/backlight.c (backend hook, boot-args backlight=2 bl_backend=hook): the CM4's
+ * DBV through DCS 0x51, two bytes, most significant first, in its normal range 176..3271 (2..1250 nits; 3272..4095 is
+ * HBM and is never asked for); dark is "all pixels off" (0x22) and lit again with "normal mode" (0x13), as Google's
+ * panel-gs-cm4.c does instead of DBV 0. The bootloader leaves 1209 (140 nits), which is what the panel goes back to.
+ */
+#define ZD_DBV_MIN      176
+#define ZD_DBV_MAX      3271
+#define ZD_DBV_BOOT     1209
+
+static bool
+zd_bl_send(uint32_t raw)
+{
+	static bool dark;
+	uint8_t c[3];
+	int e = 0;
+
+	lck_mtx_lock(&zd_lock);
+	if (raw == 0) {
+		if (!dark) {
+			c[0] = 0x22;
+			e = zd_send(c, 1);
+			dark = e == 0;
+		}
+	} else {
+		raw = raw < ZD_DBV_MIN ? ZD_DBV_MIN : raw > ZD_DBV_MAX ? ZD_DBV_MAX : raw;
+		if (dark) {
+			c[0] = 0x13;
+			e = zd_send(c, 1);
+			dark = e != 0;
+		}
+		if (e == 0) {
+			c[0] = 0x51;
+			c[1] = (uint8_t)(raw >> 8);
+			c[2] = (uint8_t)raw;
+			e = zd_send(c, 3);
+		}
+	}
+	lck_mtx_unlock(&zd_lock);
+	return e == 0;
 }
 
 static int
@@ -2305,6 +2361,7 @@ zb_get_locked(uint8_t reg, uint16_t *out)
 }
 
 static int zc_policy(int32_t temp_hundredths);
+static int32_t zc_vbus_last = -1;      /* the port controller's VBUS at the last look: 1 on, 0 off, -1 unknown */
 
 static void
 zb_thread(__unused void *parameter, __unused wait_result_t result)
@@ -2373,7 +2430,37 @@ zb_thread(__unused void *parameter, __unused wait_result_t result)
 			 * AvSOC (0x0e), not RepSOC (0x06): side by side with the bootloader's fg-soc (12.94 %), RepSOC read 0.92 %,
 			 * MixSOC 13.51 %, AvSOC 11.56 %. AvSOC is the filtered one (no jumps with load), and errs low.
 			 */
-			b.percent_hundredths = (int32_t)av * 100 / 256;
+			{
+				/*
+				 * What iOS is shown follows AvSOC, but steadily: on the battery it never goes up, on the charger never
+				 * down, and it moves at most what the measured current can account for in 10 s (at least 0.02 %), so a
+				 * gauge step or a load's sag is spread out instead of shown as several 1 % ticks in a row. Boot-arg
+				 * zsmooth=0: AvSOC as it is.
+				 */
+				static int32_t shown = -1;
+				static int smooth = -1;
+				int32_t target = (int32_t)av * 100 / 256;
+				int32_t step, vb = zc_vbus_last;
+
+				if (smooth < 0 && !PE_parse_boot_argn("zsmooth", &smooth, sizeof(smooth))) {
+					smooth = 1;
+				}
+				if (!smooth || shown < 0 || full == 0) {
+					shown = target;
+				} else {
+					int32_t full_uah = (int32_t)full * 5000 / ZB_RSENSE_MOHM;
+					int64_t ua = current_ua < 0 ? -(int64_t)current_ua : current_ua;
+					/* hundredths of a percent the current moves in 10 s: uA * 10 s / 3600 / full uAh * 10000, twice over */
+					step = (int32_t)(ua * 2 * 10 * 10000 / 3600 / (full_uah > 0 ? full_uah : 4500000));
+					if (step < 2) step = 2;
+					if (target < shown && vb != 1) {
+						shown -= (shown - target) < step ? (shown - target) : step;
+					} else if (target > shown && (vb == 1 || current_ua > 20000)) {
+						shown += (target - shown) < step ? (target - shown) : step;
+					}
+				}
+				b.percent_hundredths = shown;
+			}
 			b.voltage_uv = (int32_t)((uint32_t)vcell * 78125u / 1000u);
 			b.current_ua = current_ua;
 			b.temperature_hundredths = (int32_t)(int16_t)temp * 100 / 256;
@@ -2548,6 +2635,7 @@ zc_policy(int32_t temp_hundredths)
 	snprintf(zc_state, sizeof(zc_state), "CC_STATUS %#x POWER_STATUS %#x: %s, VBUS %s; input limit %#x, charge current %#x%s",
 	    st[0], st[1], adv == 3 ? "3.0 A source" : adv == 2 ? "1.5 A source" : adv == 1 ? "default USB source" : "no source",
 	    (st[1] & 4) ? "on" : "off", ilim, cc, enabled ? "" : " (zcharge=0: not applied)");
+	zc_vbus_last = (st[1] & 4) ? 1 : 0;
 	return (st[1] & 4) ? 1 : 0;
 }
 

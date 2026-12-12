@@ -78,8 +78,14 @@
 
 /* ---- what differs between devices ----------------------------------------------------------------- */
 
-enum bl_backend { BL_NONE, BL_DCS, BL_SOFT };
-static const char *const bl_backend_names[] = { "none", "dcs", "soft" };
+enum bl_backend { BL_NONE, BL_DCS, BL_SOFT, BL_HOOK };
+static const char *const bl_backend_names[] = { "none", "dcs", "soft", "hook" };
+/*
+ * Backend hook: a board driver that has its own way to the panel (zumapro's DSIM, drivers/board/zuma_usb_net.c) gives
+ * hakios_backlight_set_hook() a sender and the panel's numbers; raw 0 is the panel dark. Until it has, a level waits.
+ */
+static bool (*volatile hook_send)(uint32_t raw);
+static volatile uint32_t hook_min, hook_max, hook_restore;
 
 /*
  * What is used: the board's values (board/board.h: arch/arm64/boot/dts/NAME/board.dts backlight { }, and its SoC's
@@ -146,7 +152,8 @@ bl_choose(void)
 	}
 	mode = mode > 2 ? 2 : mode;
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
-		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
+		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT :
+		    strcmp(backend, "hook") == 0 ? BL_HOOK : BL_NONE;
 	}
 	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
 		profile.dsi = value;
@@ -470,6 +477,23 @@ apply(uint32_t level)
 		shown_raw = raw;
 		break;
 	}
+	case BL_HOOK: {
+		uint32_t lo = profile.raw_min ? profile.raw_min : hook_min, hi = profile.raw_max ? profile.raw_max : hook_max;
+		uint32_t raw;
+
+		if (hook_send == NULL || hi <= lo) {
+			return false;
+		}
+		raw = bl_level_to_raw(level, lo, hi);
+		if (raw == shown_raw) {
+			break;
+		}
+		if (!hook_send(raw)) {
+			return false;
+		}
+		shown_raw = raw;
+		break;
+	}
 	case BL_SOFT: {
 		uint32_t dim = bl_level_to_dim(level, soft_floor);
 
@@ -502,6 +526,15 @@ apply_dark(void)
 			break;
 		}
 		if (broken || !dcs_send(0)) {
+			return false;
+		}
+		shown_raw = 0;
+		break;
+	case BL_HOOK:
+		if (shown_raw == 0) {
+			break;
+		}
+		if (hook_send == NULL || !hook_send(0)) {
 			return false;
 		}
 		shown_raw = 0;
@@ -757,9 +790,26 @@ hakios_backlight_init(void)
  * Tried also when the backend stopped for the run: a dark panel is worse than one more command the controller may not
  * send, and a send has its own limits of time.
  */
+void hakios_backlight_set_hook(bool (*send)(uint32_t raw), uint32_t raw_min, uint32_t raw_max, uint32_t raw_restore);
+
+void
+hakios_backlight_set_hook(bool (*send)(uint32_t raw), uint32_t raw_min, uint32_t raw_max, uint32_t raw_restore)
+{
+	hook_min = raw_min;
+	hook_max = raw_max;
+	hook_restore = raw_restore;
+	hook_send = send;
+	say("backlight: hook: the panel's brightness through the board's driver, %u to %u\n", raw_min, raw_max);
+	bl_poke();
+}
+
 void
 hakios_backlight_quiesce(void)
 {
+	if (profile.backend == BL_HOOK && hook_send != NULL && hook_restore != 0) {
+		(void)hook_send(hook_restore);
+		return;
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}

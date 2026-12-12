@@ -253,6 +253,20 @@ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
 /*
+ * ... said by a thread call, not in the frame's path: printed there, under fLock, the console's time was one frame's each
+ * second -- one frame of about 50 ms in every second of a swipe (2026-12-12, 776C5456)
+ */
+static char gFpsLine[200];
+static thread_call_t gFpsCall;
+static void
+fpsSay(thread_call_param_t, thread_call_param_t)
+{
+	char line[sizeof(gFpsLine)];
+
+	strlcpy(line, gFpsLine, sizeof(line));
+	printf("%s", line);
+}
+/*
  * Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through,
  * soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). Written into the one buffer the panel is read from,
  * each frame had to wait for the readout band by band -- some 9 ms of every frame's 16 in this driver, the window
@@ -1029,6 +1043,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	} else {
 		fBackBuffer = NULL;
 		fBackBufferDescriptor = NULL;
+	}
+	if (gFps && gFpsCall == NULL) {
+		gFpsCall = thread_call_allocate(&fpsSay, NULL);
 	}
 	if (fBackBuffer != NULL && hakios_backlight_soft()) {
 		fLightCall = thread_call_allocate(&IOMobileFramebuffer::lightCall, this);
@@ -2799,10 +2816,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 			absolutetime_to_nanoseconds(fSecStart, &start_ms);
 			start_ms /= NSEC_PER_MSEC;
-			printf("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
+			snprintf(gFpsLine, sizeof(gFpsLine), "fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
 			    start_ms / 1000, start_ms % 1000, fSecFrames, moving_us ? (uint32_t) (fSecMovingFrames * 1000000ull / moving_us) : 0,
 			    moving_us ? (uint32_t) (fSecMovingFrames * 10000000ull / moving_us % 10) : 0, fSecMovingFrames, moving_us / 1000,
 			    fSecLongest, fSecLate, fSecLate2);
+			if (gFpsCall != NULL) {
+				thread_call_enter(gFpsCall);
+			}
 		}
 		fSecStart = began;
 		fSecMoving = 0;

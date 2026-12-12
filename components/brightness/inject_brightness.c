@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <syslog.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 typedef signed char (*set_fn)(id, SEL, id, id);
@@ -49,6 +51,15 @@ static void
 say(const char *text)
 {
 	write(2, text, strlen(text));
+	syslog(LOG_NOTICE, "%s", text);         /* (also in the unified log: SpringBoard's standard error goes nowhere) */
+	if (trace) {                            /* ... and, while tracing, in a file */
+		int fd = open("/var/tmp/hakios-brightness.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+		if (fd >= 0) {
+			write(fd, text, strlen(text));
+			close(fd);
+		}
+	}
 }
 
 static bool
@@ -79,6 +90,22 @@ number_of(CFTypeRef value, double *out)
 	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
 		return CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, out);
 	}
+	/*
+	 * iOS 27: backboardd's BrightnessSystem is given DisplayBrightness as a dictionary (the level and how to get there);
+	 * the level is under one of these names
+	 */
+	if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		static const CFStringRef names[] = { CFSTR("DisplayBrightness"), CFSTR("Brightness"), CFSTR("Value"),
+			CFSTR("value"), CFSTR("Level"), CFSTR("level"), CFSTR("Nits") };
+
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) - 1; i++) {
+			CFTypeRef inner = CFDictionaryGetValue((CFDictionaryRef)value, names[i]);
+
+			if (inner != NULL && CFGetTypeID(inner) == CFNumberGetTypeID()) {
+				return CFNumberGetValue((CFNumberRef)inner, kCFNumberDoubleType, out);
+			}
+		}
+	}
 	return false;
 }
 
@@ -107,6 +134,26 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 		    value != NULL ? " (not a number)" : "");
 	}
 	say(line);
+	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		static int described;
+
+		if (described++ < 30) {
+			CFStringRef d = CFCopyDescription(value);
+			char text[600] = "?";
+
+			if (d != NULL) {
+				CFStringGetCString(d, text, sizeof(text), kCFStringEncodingUTF8);
+				CFRelease(d);
+			}
+			for (char *c = text; *c; c++) {
+				if (*c == '\n' || *c == '\t') {
+					*c = ' ';
+				}
+			}
+			snprintf(line, sizeof(line), "hakios-brightness: %s: %.*s\n", process, 230, text);
+			say(line);
+		}
+	}
 }
 
 /* What the kernel is told, for a property of ours (any other is not looked at). */
@@ -149,6 +196,14 @@ from_kernel(CFTypeRef key)
 		}
 		level = (float)value / 1000.0f;
 		return CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &level);
+	}
+	/*
+	 * Whether the brightness can be set at all (iOS 27: BKSDisplayBrightnessIsBrightnessLevelControlAvailable, and the
+	 * slider of Control Center greyed out without it): yes, the kernel has a backlight (this library is only in when it has)
+	 */
+	if (key_is(key, CFSTR("BrightnessLevelControlAvailable")) || key_is(key, CFSTR("CBBrightnessControlAvailable")) ||
+	    key_is(key, CFSTR("AutoBrightnessAvailable")) || key_is(key, CFSTR("CBAutoBrightnessAvailable"))) {
+		return CFRetain(kCFBooleanTrue);
 	}
 	if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
 		if (!read_value("hw.backlight.auto", &value)) {
@@ -276,10 +331,15 @@ brightness_init(void)
 	char backend[16] = "?";
 	size_t backend_size = sizeof(backend);
 
+	trace = access("/var/mobile/Library/Preferences/hakios-bl-trace", F_OK) == 0;
+
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
 	}
+	/* ... or the file /var/mobile/Library/Preferences/hakios-bl-trace present, which needs no new kernel */
+	trace = trace || access("/var/mobile/Library/Preferences/hakios-bl-trace", F_OK) == 0;
+	say("hakios-brightness: loaded\n");
 	{
 		const char *name = getprogname();
 

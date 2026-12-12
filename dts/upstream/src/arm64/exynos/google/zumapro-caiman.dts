@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The Pixel 9 Pro (caiman, Google Tensor G4 "zumapro") for HakiOS's U-Boot.
+ *
+ * Adapted from the Pixel 8a's zuma-akita.dts (Martinvlba/hakios-devices-akita) with zumapro's numbers: the RAM as
+ * caiman-xnu read it from the live phone's /proc/iomem (2 GiB at 0x80000000, 14 GiB at 0x880000000), and the
+ * statically placed /reserved-memory regions of the zumapro base device tree. Google's bootloader starts U-Boot from
+ * RAM (fastboot boot); U-Boot starts the HakiOS loader with bootefi. U-Boot has no driver for zumapro's blocks: this
+ * tree holds only what it can use as the bootloader left it (RAM, framebuffer, arch timer, PSCI).
+ *
+ * Status: written from the device tree and caiman-xnu's notes, not yet run on the phone.
+ */
+
+/dts-v1/;
+
+/ {
+	model = "Google Pixel 9 Pro";
+	compatible = "google,caiman", "google,zumapro";
+	chassis-type = "handset";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * The panel (1280 x 2856, DSI command mode) as the bootloader left it. 0xfac00000 is where this bootloader family
+		 * puts its splash on the Pixel 6, 7 Pro, 8 Pro and 8a; on caiman it is not known yet. The board code
+		 * (exynos-mobile.c, caiman_fb_fixup) reads the live address from DPP0's RDMA base (0x19900040, as caiman-xnu's
+		 * shim does), writes it here before the video driver starts, and prints it.
+		 */
+		framebuffer0: framebuffer@fac00000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xfac00000 0x0 (1280 * 2856 * 4)>;
+			width = <1280>;
+			height = <2856>;
+			stride = <(1280 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x80000000>,
+		      <0x8 0x80000000 0x3 0x80000000>;
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		clock-frequency = <24576000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* HakiOS: the loader's payload, 64 MiB (arch/arm64/boot/src/conventions.h PAYLOAD_BASE) */
+		hakios-payload@f0000000 {
+			reg = <0x0 0xf0000000 0x0 0x4000000>;
+			no-map;
+		};
+		/* the bootloader's framebuffer (above), kept from U-Boot's allocations */
+		splash@fac00000 {
+			reg = <0x0 0xfac00000 0x0 (1280 * 2856 * 4)>;
+			no-map;
+		};
+
+		/* zumapro's base device tree, as it places them */
+		ect_binary@90000000 { reg = <0x0 0x90000000 0x0 0x60000>; no-map; };
+		gsa@90200000 { reg = <0x0 0x90200000 0x0 0x3ff000>; no-map; };
+		gsa@905ff000 { reg = <0x0 0x905ff000 0x0 0x1000>; no-map; };
+		gxp_scratchpad@91300000 { reg = <0x0 0x91300000 0x0 0x60000>; no-map; };
+		iif_wait_table@91360000 { reg = <0x0 0x91360000 0x0 0x20000>; no-map; };
+		iif_signal_table@91380000 { reg = <0x0 0x91380000 0x0 0x20000>; no-map; };
+		gxp_secure_data@91400000 { reg = <0x0 0x91400000 0x0 0x900000>; no-map; };
+		gxp_fw@91d00000 { reg = <0x0 0x91d00000 0x0 0x300000>; no-map; };
+		gxp_mcu_fw@92000000 { reg = <0x0 0x92000000 0x0 0x400000>; no-map; };
+		tpu_fw@93000000 { reg = <0x0 0x93000000 0x0 0x1000000>; no-map; };
+		aoc@94000000 { reg = <0x0 0x94000000 0x0 0x3000000>; no-map; };
+		xhci_dma_dram@97000000 { reg = <0x0 0x97000000 0x0 0x400000>; no-map; };
+		seclog_mem@c3000000 { reg = <0x0 0xc3000000 0x0 0x90000>; no-map; };
+		header@d8100000 { reg = <0x0 0xd8100000 0x0 0x10000>; no-map; };
+		log_kevents@d8110000 { reg = <0x0 0xd8110000 0x0 0x700000>; no-map; };
+		log_s2d@d8810000 { reg = <0x0 0xd8810000 0x0 0x1800000>; no-map; };
+		log_array_reset@da010000 { reg = <0x0 0xda010000 0x0 0xa00000>; no-map; };
+		log_array_panic@daa10000 { reg = <0x0 0xdaa10000 0x0 0xa00000>; no-map; };
+		log_slcdump@db410000 { reg = <0x0 0xdb410000 0x0 0x1100000>; no-map; };
+		log_preslcdump@dc510000 { reg = <0x0 0xdc510000 0x0 0x1100000>; no-map; };
+		log_bcm@dd610000 { reg = <0x0 0xdd610000 0x0 0x400000>; no-map; };
+		log_itmon@dda10000 { reg = <0x0 0xdda10000 0x0 0x10000>; no-map; };
+		log_s2d_extract@dda20000 { reg = <0x0 0xdda20000 0x0 0x600000>; no-map; };
+		cp_rmem_1@e8000000 { reg = <0x0 0xe8000000 0x0 0x2000000>; no-map; };
+		cp_rmem@ea400000 { reg = <0x0 0xea400000 0x0 0xc00000>; no-map; };
+		cp_msi_rmem@f6200000 { reg = <0x0 0xf6200000 0x0 0x1000>; no-map; };
+		abl@f8800000 { reg = <0x0 0xf8800000 0x0 0x2000000>; no-map; };   /* 32 MiB on zumapro (16 on zuma) */
+		dss_log_reserved@fd3f0000 { reg = <0x0 0xfd3f0000 0x0 0xe000>; no-map; };
+		debug_kinfo_reserved@fd3fe000 { reg = <0x0 0xfd3fe000 0x0 0x1000>; no-map; };
+		ramoops_mem@fd3ff000 { reg = <0x0 0xfd3ff000 0x0 0x400000>; no-map; };
+		bldr_log_reserved@fd800000 { reg = <0x0 0xfd800000 0x0 0x100000>; no-map; };
+		/* not in zumapro's base tree, kept from zuma's (akita) to be safe: the secure world's memory */
+		sec_dram@b6200000 { reg = <0x0 0xb6200000 0x0 0x9e00000>; no-map; };
+		sec_pt@e0000000 { reg = <0x0 0xe0000000 0x0 0x3800000>; no-map; };
+	};
+};

@@ -272,3 +272,10 @@ config RKMTD
 	  Enable "rkmtd" class and driver to create a virtual block device
 	  to transfer Rockchip boot block data to and from NAND with block
 	  orientate tools like "ums" and "rockusb".
+
+config ZUMAPRO_UFS_HAKIOS
+	bool "Google Tensor G4 (zumapro) UFS, read only, for HakiOS"
+	depends on BLK && ARM64
+	help
+	  Brings zumapro's UFS back up after Google's bootloader shut it down and
+	  serves its LUN 0 as a read-only block device (command zpufs).

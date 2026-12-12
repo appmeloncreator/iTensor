@@ -1,0 +1,61 @@
+# HakiOS's U-Boot for the Pixel 9 Pro (caiman, Google Tensor G4 "zumapro"), adapted from the Pixel 8a's
+# hakios_akita_defconfig (Martinvlba/hakios-devices-akita). Started by Google's bootloader from RAM (fastboot boot).
+# U-Boot's generic Exynos phone board with what zumapro has in U-Boot: the CPU, the RAM, the timer, PSCI and the
+# framebuffer the bootloader left running. No clocks, pins, USB or UFS drivers yet; the loader and its payload ride
+# behind U-Boot in the boot image (hakios-caiman.env).
+CONFIG_ARM=y
+CONFIG_SKIP_LOWLEVEL_INIT=y
+CONFIG_COUNTER_FREQUENCY=24576000
+CONFIG_ARMV8_CNTFRQ_BROKEN=y
+CONFIG_POSITION_INDEPENDENT=y
+CONFIG_ARCH_EXYNOS=y
+CONFIG_TARGET_EXYNOS_MOBILE=y
+CONFIG_SYS_MALLOC_LEN=0x2000000
+CONFIG_SYS_MALLOC_F_LEN=0x16000
+# two banks: 2 GiB at 0x80000000, 14 GiB at 0x880000000 (zumapro-caiman.dts)
+CONFIG_NR_DRAM_BANKS=2
+CONFIG_DEFAULT_DEVICE_TREE="exynos/google/zumapro-caiman"
+CONFIG_OF_UPSTREAM=y
+CONFIG_SYS_BOOTM_LEN=0x2000000
+CONFIG_SYS_LOAD_ADDR=0x80000000
+CONFIG_SAVE_PREV_BL_FDT_ADDR=y
+CONFIG_SAVE_PREV_BL_INITRAMFS_START_ADDR=y
+CONFIG_ENV_SOURCE_FILE="hakios-caiman"
+CONFIG_SYS_PBSIZE=1024
+CONFIG_BOOTDELAY=0
+# CONFIG_DISPLAY_CPUINFO is not set
+# exynos-mobile's misc_init_r() wants an eMMC; this phone has UFS, which U-Boot cannot reach yet
+# CONFIG_MISC_INIT_R is not set
+CONFIG_BOARD_EARLY_INIT_F=y
+CONFIG_USE_PREBOOT=y
+CONFIG_HUSH_PARSER=y
+CONFIG_CMD_MEM_SEARCH=y
+CONFIG_CMD_SETEXPR=y
+CONFIG_CMD_BOOTEFI=y
+CONFIG_CMD_PAUSE=y
+CONFIG_CMD_POWEROFF=y
+CONFIG_CMD_SMC=y
+CONFIG_CMD_TIME=y
+CONFIG_CMD_CACHE=y
+CONFIG_VIDEO=y
+CONFIG_VIDEO_SIMPLE=y
+CONFIG_CONSOLE_RECORD=y
+CONFIG_CONSOLE_RECORD_INIT_F=y
+CONFIG_CONSOLE_RECORD_OUT_SIZE=0x6000
+# CONFIG_REQUIRE_SERIAL_CONSOLE is not set
+CONFIG_PANIC_HANG=y
+CONFIG_SYSRESET=y
+CONFIG_ARM_SMCCC=y
+CONFIG_SYSRESET_PSCI=y
+# CONFIG_PSCI_RESET is not set
+# The loader keeps U-Boot's boot services while the kernel runs and has a watchdog of its own
+# CONFIG_WATCHDOG_AUTOSTART is not set
+# Nothing on the phone's storage is ever written by this U-Boot
+# CONFIG_EFI_RUNTIME_UPDATE_CAPSULE is not set
+# CONFIG_EFI_CAPSULE_ON_DISK is not set
+# CONFIG_EFI_CAPSULE_FIRMWARE_RAW is not set
+# CONFIG_TOOLS_MKEFICAPSULE is not set
+# zumapro's UFS, read only (drivers/block/zumapro_ufs.c, command zpufs): LUN 0 as an EFI Block I/O for the loader
+CONFIG_ZUMAPRO_UFS_HAKIOS=y
+# its block device hangs under a UCLASS_MISC parent
+CONFIG_MISC=y

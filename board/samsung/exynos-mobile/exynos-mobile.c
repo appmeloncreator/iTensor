@@ -6,6 +6,8 @@
  */
 
 #include <asm/armv8/mmu.h>
+#include <asm/io.h>
+#include <linux/libfdt.h>
 #include <blk.h>
 #include <bootflow.h>
 #include <ctype.h>
@@ -129,6 +131,8 @@ static void exynos_parse_dram_banks(const void *fdt_base)
 	}
 }
 
+/* only for misc_init_r(): the eMMC and its fastboot buffer (HakiOS caiman builds without them) */
+#if IS_ENABLED(CONFIG_MISC_INIT_R)
 static void exynos_env_setup(void)
 {
 	const char *bootargs = exynos_prev_bl_get_bootargs();
@@ -293,6 +297,7 @@ static int exynos_fastboot_setup(void)
 
 	return 0;
 }
+#endif
 
 int board_fdt_blob_setup(void **fdtp)
 {
@@ -319,9 +324,49 @@ int timer_init(void)
 	return 0;
 }
 
+/*
+ * HakiOS, Pixel 9 Pro (caiman, zumapro): the bootloader's framebuffer is placed at boot, so the tree's
+ * simple-framebuffer address is a guess. DPP0's RDMA base (0x19900040) holds the live one (caiman-xnu's shim reads
+ * it the same way); it is written into the tree before the video driver probes. The panel runs in DSI command mode
+ * and the bootloader leaves DECON0's trigger masked (TRIG_CON 0x19470030 = 0x3070): 0x3061 unmasks it, as on the
+ * Pixel 6/7/8 family, so what U-Boot draws reaches the panel. Only the exact masked value is changed.
+ */
+#define CAIMAN_DPP0_RDMA_BASE	0x19900040UL
+#define CAIMAN_DECON0_TRIG_CON	0x19470030UL
+#define CAIMAN_FB_BYTES		(1280ULL * 2856 * 4)
+
+static u32 caiman_fb_live __section(".data");
+static u32 caiman_trig_was __section(".data");
+
+static void caiman_fb_fixup(void *fdt)
+{
+	fdt64_t reg[2];
+	int off;
+	u32 fb;
+
+	if (fdt_node_check_compatible(fdt, 0, "google,caiman"))
+		return;
+
+	caiman_trig_was = readl(CAIMAN_DECON0_TRIG_CON);
+	if (caiman_trig_was == 0x3070)
+		writel(0x3061, CAIMAN_DECON0_TRIG_CON);
+
+	fb = readl(CAIMAN_DPP0_RDMA_BASE);
+	caiman_fb_live = fb;
+	if (fb < 0x80000000)
+		return;
+	off = fdt_path_offset(fdt, "/chosen/framebuffer@fac00000");
+	if (off < 0)
+		return;
+	reg[0] = cpu_to_fdt64(fb);
+	reg[1] = cpu_to_fdt64(CAIMAN_FB_BYTES);
+	fdt_setprop_inplace(fdt, off, "reg", reg, sizeof(reg));
+}
+
 int board_early_init_f(void)
 {
 	exynos_parse_dram_banks(gd->fdt_blob);
+	caiman_fb_fixup((void *)gd->fdt_blob);
 
 	return 0;
 }
@@ -355,9 +400,14 @@ int dram_init_banksize(void)
 
 int board_init(void)
 {
+	if (caiman_fb_live || caiman_trig_was)
+		printf("caiman: framebuffer at 0x%08x (DPP0 RDMA), DECON0 TRIG_CON was 0x%x\n",
+		       caiman_fb_live, caiman_trig_was);
+
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MISC_INIT_R)
 int misc_init_r(void)
 {
 	int ret;
@@ -370,3 +420,4 @@ int misc_init_r(void)
 
 	return exynos_fastboot_setup();
 }
+#endif

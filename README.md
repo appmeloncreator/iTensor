@@ -10,6 +10,9 @@ The iOS parts are fetched and packed locally by each person from their own copy.
 |---|---|---|
 | `kernel` | The HakiOS xnu kernel tree with the Pixel 9 Pro drivers (`drivers/board/zuma_*.c`, `drivers/iokit/ZumaMali.cpp`, the loader, HFS+ data volume) | [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) |
 | `malimetal` | The Metal plugin and DRM layer for the Mali GPU (Mesa panvk underneath) | [Ken-u/MaliMetal](https://github.com/Ken-u/MaliMetal) |
+| `metal2vulkan` | The Metal-to-Vulkan translation runtime MaliMetal uses, with our fixes for iOS 27 apps (GPL/LGPL, full history) | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan) |
+
+Build, flash and test scripts are in [`tools/`](tools/).
 
 ## What works (December 2026)
 
@@ -24,7 +27,7 @@ The iOS parts are fetched and packed locally by each person from their own copy.
 ## Licences and credits
 
 Each branch keeps its upstream's licences: the kernel tree APSL-2.0 and MIT (see its `NOTICE.md` and `LICENSES/`),
-MaliMetal BSD-2-Clause-Patent. Register facts for the Pixel's chips come from Google's GPL kernel sources and are named
+MaliMetal BSD-2-Clause-Patent, metal2vulkan its GPL/LGPL licences, `tools/` MIT. Register facts for the Pixel's chips come from Google's GPL kernel sources and are named
 in the code's comments; no code was copied from them.
 
 Progress is tracked on the iOSOnAnd tracker: https://hackios.appaiproxy.com/device/pixel-9-pro

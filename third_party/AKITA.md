@@ -1,9 +1,9 @@
-# Files used from hakios-devices-akita
+# Files used from the Pixel 8a (akita) port
 
-[Martinvlba/hakios-devices-akita](https://github.com/Martinvlba/hakios-devices-akita), the HakiOS port to the Pixel 8a (akita,
+The HakiOS port by [Martinvlba](https://github.com/Martinvlba) to the Pixel 8a (akita,
 Tensor G3 "zuma"), is where the Pixel 9 Pro (Tensor G4 "zumapro") port started: both phones have the Mali-G715 MC7 and close chips.
-These are the files this port used, linked at the commit used (`5fc8af0`). The repository has no licence, so its files are
-linked here and not copied; the submodule `third_party/hakios-devices-akita` points at the same commit.
+These are the files this port used, linked at the commit used (`5fc8af0`). Only these files were used, so only these are linked; they have no licence, so they are
+linked here and not copied.
 
 | File | What this port took from it |
 |---|---|

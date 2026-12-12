@@ -29,7 +29,7 @@ Google's GPL Pixel kernel sources ([soc/gs](https://android.googlesource.com/ker
 [display](https://android.googlesource.com/kernel/google-modules/display) and panel drivers, [bms](https://android.googlesource.com/kernel/google-modules/bms)),
 the [Linux kernel](https://github.com/torvalds/linux) (rtc-s5m, Samsung S2MPG, Exynos HSI2C, TCPCI), and these other ports, which are credited
 but **not included because they carry no licence** (their code can only be published by their authors):
-[hakios-devices-akita](https://github.com/Martinvlba/hakios-devices-akita) (Martinvlba, the Pixel 8a port whose Tensor ACPM, touch and DVFS bring-up this port started from; the files used are listed in [third_party/AKITA.md](third_party/AKITA.md), linked as the submodule `third_party/hakios-devices-akita` at the commit used, `git submodule update --init` fetches it from its author),
+the Pixel 8a (akita) port by [Martinvlba](https://github.com/Martinvlba) (only the files this port used are linked, in [third_party/AKITA.md](third_party/AKITA.md)), linked as the submodule `third_party/hakios-devices-akita` at the commit used, `git submodule update --init` fetches it from its author),
 [UniXNU / AdrenoMetal](https://github.com/UniXNU/AdrenoMetal), the Galaxy A21s (Exynos 850) iOS 27 port, and the Scion docs.
 The OnePlus Nord 2 port ([frxncyyy/ios-denniz](https://github.com/frxncyyy/ios-denniz)) is credited in the kernel's NOTICE.md.
 

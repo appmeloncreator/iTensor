@@ -435,5 +435,6 @@ hakios_net_init(void)
 {
 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+	hakios_zuma_usb_net_init();
 	hakios_virtio_net_init();
 }

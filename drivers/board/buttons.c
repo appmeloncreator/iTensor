@@ -298,6 +298,62 @@ button_unread(const struct peripheral *p, struct button *b)
  * lock, which no processor that has gone can be holding. A press wakes the system; the poll thread then says it, so that
  * the screen comes on (the press may be over by the time the thread runs again).
  */
+/*
+ * The Tensor G4 phones (caiman, Pixel 9 Pro; boot-arg buttons_zuma=1): no Qualcomm PMIC arbiter. The three keys are
+ * plain pins of the always-on pin controller (pinctrl@154d0000, Linux zumapro_pin_alive), active low, as the phone's
+ * own device tree has them (gpio_keys): power gpa4-0, volume down gpa4-1, volume up gpa6-2. The bank's data
+ * register (CON +0, DAT +4) is read and nothing is written: the firmware has left the pins as inputs with their pulls,
+ * and reads the same keys itself (fastboot, recovery). Port of caiman-xnu's tegu_keys_zuma.c.
+ */
+static void buttons_woken(bool held);
+#define ZUMA_ALIVE_PINCTRL      0x154d0000UL
+static bool zuma_keys;
+static struct zuma_pin {
+	struct button * key;
+	uint32_t        dat;            /* offset of the bank's DAT register */
+	uint32_t        bit;
+	volatile uint32_t *reg;
+} zuma_pins[] = {
+	{ &power, 0x80 + 4, 0 },        /* gpa4-0 */
+	{ &volume_down, 0x80 + 4, 1 },  /* gpa4-1 */
+	{ &volume_up, 0xa0 + 4, 2 },    /* gpa6-2 */
+};
+
+static bool
+zuma_pressed(const struct zuma_pin *z)
+{
+	return z->reg != NULL && ((*z->reg >> z->bit) & 1) == 0;
+}
+
+static void
+zuma_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	vm_offset_t base = ml_io_map(ZUMA_ALIVE_PINCTRL, 0x1000);
+
+	if (base == 0) {
+		printf("buttons: the always-on pin controller (%#lx) could not be mapped: no buttons\n", ZUMA_ALIVE_PINCTRL);
+		thread_terminate(current_thread());
+	}
+	for (unsigned i = 0; i < sizeof(zuma_pins) / sizeof(zuma_pins[0]); i++) {
+		struct zuma_pin *z = &zuma_pins[i];
+
+		z->reg = (volatile uint32_t *)(base + z->dat);
+		z->key->usable = true;
+		z->key->last = zuma_pressed(z);
+		z->key->live = !z->key->last;
+		printf("buttons: %s is pin %u of the bank at %#lx: DAT %#x, %s\n", z->key->name, z->bit,
+		    ZUMA_ALIVE_PINCTRL + z->dat - 4, *z->reg, z->key->last ? "reads held: not believed until released" : "released");
+	}
+	printf("buttons: watching power, volume-up, volume-down (Tensor pins), every %u ms: power is the side button\n", POLL_MS);
+	for (;;) {
+		buttons_woken(zuma_pressed(&zuma_pins[0]));
+		for (unsigned i = 0; i < sizeof(zuma_pins) / sizeof(zuma_pins[0]); i++) {
+			button_look(zuma_pins[i].key, zuma_pressed(&zuma_pins[i]));
+		}
+		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+	}
+}
+
 bool hakios_buttons_power_down(void);
 volatile bool hakios_buttons_woke;
 
@@ -306,6 +362,9 @@ hakios_buttons_power_down(void)
 {
 	uint8_t status;
 
+	if (zuma_keys) {
+		return power.usable && zuma_pressed(&zuma_pins[0]);
+	}
 	return power.usable && spmi_read(&pon, REG_RT_STATUS, &status, 1) == NULL && (status & pon_kpdpwr) != 0;
 }
 
@@ -604,6 +663,17 @@ hakios_buttons_init(void)
 	if (!enabled) {
 		return;
 	}
+	{
+		uint32_t zuma = 0;
+
+		if (PE_parse_boot_argn("buttons_zuma", &zuma, sizeof(zuma)) && zuma != 0) {
+			zuma_keys = true;
+			if (kernel_thread_start(zuma_thread, NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+			return;
+		}
+	}
 	if (!hakios_board_has(HAKIOS_HAS_BUTTONS_PMIC)) {
 		printf("buttons: disabled: this board's board.dts lists no \"buttons-pmic\"\n");
 		return;
@@ -653,3 +723,6 @@ hakios_buttons_init(void)
  * processor time; it would be a system that sleeps and is to be woken by a key, and this one
  * does not sleep.
  */
+
+/* the Pixel 9 Pro's touch screen (touch_zuma=1): its own file, compiled with this one */
+#include "zuma_touch.c"

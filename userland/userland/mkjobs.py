@@ -238,7 +238,8 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
     # syncdefaultsd and osanalyticshelper out again: 32 and 39 crashes in four minutes)
-    DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd',
+    # (axassetsd, the accessibility assets' loader, spins at 150 % of a core retrying downloads it cannot make here)
+    DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd', 'axassetsd',
             'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
             # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
             # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)

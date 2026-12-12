@@ -1964,11 +1964,18 @@ bootok(void)
 	return ok;
 }
 
+/*
+ * `watch SECS once` (save_and_stop): one save SECS seconds in -- once the boot is through, with what it built (the
+ * caches the next boot then finds) -- and no write after it: a save holds the storage for as long as it takes, and
+ * the phone in use is not to wait on one. The kernel's ask at the end of a run is answered without a save.
+ */
+static int save_and_stop;
+
 static int
 watch(int seconds)
 {
 	uint64_t last = 0;
-	int asked = 0;
+	int asked = 0, saved = 0;
 
 	fd = open(DEVICE, O_RDWR, 0);
 	if (fd < 0) {
@@ -2016,8 +2023,21 @@ watch(int seconds)
 			asked = 1;
 		}
 		gettimeofday(&tv, NULL);
+		if (asked && save_and_stop && saved) {
+			(void)sysctl_set_int("kern.hakios.var_save", VAR_SAVE_DONE);
+			return 1;
+		}
+		if (save_and_stop && saved) {
+			usleep(1000000);
+			continue;
+		}
 		if (asked || (seconds > 0 && (uint64_t)tv.tv_sec - last >= (uint64_t)seconds)) {
 			int ok = save_once();
+
+			saved = 1;
+			if (save_and_stop) {
+				printf("var_store: the boot's save is %s; no more writes this run\n", ok ? "done" : "NOT done");
+			}
 
 			if (!ok) {
 				printf("var_store: this save came to nothing; the store keeps what it had\n");
@@ -2082,6 +2102,12 @@ var_on_flash(void)
 	static char text[2048];
 	size_t len = sizeof(text) - 1;
 
+	struct stat st;
+
+	/* the data volume moved onto the flash (init.c: var_apfs's or var_hfs's volume) leaves this mark in it */
+	if (stat("/private/var/.hakios-var-moved", &st) == 0) {
+		return 1;
+	}
 	if (sysctlbyname("kern.apfs_rw", text, &len, NULL, 0) != 0) {
 		return 0;
 	}
@@ -2203,6 +2229,7 @@ main(int argc, char **argv, char **envp)
 			printf("var_store: var_store_skip: the store is only looked at this boot, not saved\n");
 			return 0;
 		}
+		save_and_stop = argc > 3 && strcmp(argv[3], "once") == 0;
 		return watch(argc > 2 ? (int)parse_number(argv[2]) : 0) ? 0 : 1;
 	}
 	fd = open(DEVICE, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 || strcmp(what, "verify") == 0 ? O_RDONLY : O_RDWR, 0);

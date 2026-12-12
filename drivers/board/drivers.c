@@ -33,13 +33,19 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_zuma_touch_init(void);       /* bsd/dev/board/zuma_touch.c (in buttons.c) */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
 touch_controller_init(void)
 {
-	int32_t asked = 0;
+	int32_t asked = 0, zuma = 0;
 
+	/* the Tensor G4 phones (caiman): the S3908 on zumapro's SPI, by boot-arg until the board file can say it */
+	if (PE_parse_boot_argn("touch_zuma", &zuma, sizeof(zuma)) && zuma != 0) {
+		hakios_zuma_touch_init();
+		return;
+	}
 	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
 		if (CONFIG_TOUCH_FTS) {
 			hakios_fts_init();
@@ -63,6 +69,8 @@ touch_controller_init(void)
 		hakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\"touch-...\")\n", asked);
 	}
 }
+
+void hakios_hfs_init(void);      /* bsd/hfs/hfs_hakios.c */
 
 void
 hakios_drivers_init(void)
@@ -106,6 +114,7 @@ hakios_drivers_init(void)
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */
 	}
+	hakios_hfs_init();      /* Apple's HFS+ (bsd/hfs, from Jesvi-iOS): /private/var on the flash with var_hfs=1 */
 	hakios_net_init();             /* en0, if something carries its frames */
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */

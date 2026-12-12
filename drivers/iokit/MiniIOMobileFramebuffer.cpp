@@ -43,6 +43,18 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+/* drivers/iokit/ZumaMali.cpp: the Mali GPU's fence (caiman). Weak: other boards build no Mali driver. */
+extern "C" int mali_fence_take(uint64_t * entries, unsigned cap) __attribute__((weak));
+extern "C" int mali_fence_done(const uint64_t * entries, unsigned count) __attribute__((weak));
+extern "C" void mali_fence_describe(const uint64_t * entries, unsigned count) __attribute__((weak));
+extern "C" uint64_t mali_render_submits(void) __attribute__((weak));
+/* fb_mali=0: frames go on the panel without waiting for the Mali GPU (as before 2026-12-10) */
+static TUNABLE(uint32_t, gMaliWait, "fb_mali", 1);
+#define MALI_FENCE_CAP          16
+#define MALI_NEW_MS             33      /* a swap with no drawing since the frame before: waited for its drawing this long */
+#define MALI_DONE_MS            2000    /* the render server's GPU work: waited for until it is done, this long at most */
+extern "C" bool mali_clean_caches(void) __attribute__((weak));
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* board/kernel.h */
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -93,6 +105,7 @@ enum {
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
 #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
 #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
+#define SWAP_LAST_MS            4000                    /* ... unless no newer swap waits: then waited for this long in all */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -154,6 +167,9 @@ static TUNABLE(uint32_t, gRecMegabytes, "rec_mb", 480);
 static TUNABLE(uint32_t, gRecRing, "rec_ring", 0);
 static TUNABLE(uint32_t, gRecStep, "rec_step", 3);
 static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
+/* fb_again=0: the last frame is not shown again once things are still (presenter()) */
+static TUNABLE(uint32_t, gShowAgain, "fb_again", 1);
+#define SHOW_AGAIN_TIMES        3
 /*
  * Boot-arg fb_filter=0: the picture is scaled to the panel nearest neighbour, as it once was. The
  * iPhone's 1125 x 2436 on this panel's 1080 x 2400 is 45 columns and 36 rows fewer: nearest
@@ -251,6 +267,20 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
 #define SSPP_SRC0_ADDR          0x14
+/*
+ * (HakiOS caiman, 2026-12-10) Tensor G4's display (Exynos DPU, Google's cal_9865: regs-decon.h, regs-dpp.h). The firmware
+ * leaves DECON0 in command mode, its frames started by the panel's TE (TRIG_CON HW_TRIG_EN), and DPP0's DMA fetching its
+ * framebuffer (RDMA_BASEADDR_P0). A new base address takes at the next frame start once DECON0's shadow update is asked
+ * for (SHD_REG_UP_REQ: the bits clear as it takes); RDMA_BASEADDR_P0 + DMA_SHD_OFFSET is the address in use.
+ */
+#define EXY_DECON0_PA           0x19470000u
+#define EXY_DPP0_DMA_PA         0x19900000u
+#define EXY_FRAME_CNT           0x0004
+#define EXY_GLOBAL_CON          0x0020
+#define EXY_SHD_REG_UP_REQ      0x0050
+#define EXY_SHD_UP_BITS         ((1u << 31) | (1u << 20) | 0x3fffu)     /* GLOBAL, CMP (decon 0), every window */
+#define EXY_RDMA_BASEADDR_P0    0x0040
+#define EXY_DMA_SHD_OFFSET      0x0400
 #define CTL_FLUSH               0x18
 #define INTF_INTR_STATUS        0x1c4                   /* (DPU 7's interface interrupts, dpu_hw_interrupts.c: bit 0 an underrun) */
 /* the pipe's fetch and its scaler (dpu_hw_sspp.c, dpu_hw_util.c: QSEED3, whose layout QSEED3LITE keeps; the device tree's
@@ -282,11 +312,13 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
+extern "C" uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;     /* osfmk/arm/pmap/pmap.c (pmap_paddr_t) */
 extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 class IOMobileFramebuffer;
-static IOMobileFramebuffer * gFlipping;         /* the one that flips, for hakios_display_quiesce() */
+static IOMobileFramebuffer * gFlipping;
+static IOMobileFramebuffer * gShot;              /* the panel, for hakios_fb_shot() */         /* the one that flips, for hakios_display_quiesce() */
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -428,7 +460,8 @@ struct rec_frame {
 	uint64_t nanoseconds;           /* since the first frame of the recording */
 };
 
-extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
+extern "C" uint64_t loader_recording[3];
+extern "C" int hakios_rec_frozen;           /* board/zuma_usb_net.c: the recording is being read out (caiman) */        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
 
 /*
  * The panel's light made in software (bsd/dev/board/backlight.c, backend soft: a machine whose panel's
@@ -527,6 +560,7 @@ public:
 	 */
 	uint8_t         fLayers[SWAP_SIZE];
 	uint32_t        fShowFresh;                     /* show(): the layers the swap being shown gave anew */
+	bool            fAgain;                         /* show(): the last frame shown again (presenter): no queue slot of its own */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -546,6 +580,7 @@ public:
 	uint32_t        fStatOnBeat;            /* frames that waited for a refresh, and for how long together */
 	uint64_t        fStatBeatWait;
 	uint32_t        fStatSurfaces[8];       /* the first different surfaces the bottom layer was given */
+	uint32_t        fStatAgain;             /* the last frame shown again once things were still (showAgain) */
 	uint32_t        fStatHeld, fStatLost;   /* swaps that waited for the one before; that gave up waiting */
 	uint64_t        fSwapTime;              /* when the last swap was handed over */
 	uint32_t        fStatSwapsLate;         /* swaps that came more than a refresh and a quarter after the one before (and no pause) */
@@ -561,6 +596,9 @@ public:
 		uint32_t sid, drawn;
 	}               fShown[SHOWN_SLOTS];    /* show(): the GPU submission each surface was last shown after */
 	unsigned        fShownNext;
+	uint64_t        fMaliShownSubmits;      /* (Mali) the render server's submits when the last frame went on the panel */
+	uint32_t        fStatMaliWaits, fStatMaliNoWork, fStatMaliGaveUp;
+	void            maliWait(void);
 	uint32_t        fStatStale, fStatStaleShown; /* swaps of a surface not drawn again since shown; still not after SWAP_NEW_MS */
 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
 	uint32_t        fStatFrames;
@@ -586,6 +624,14 @@ public:
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
+	/* (caiman, Tensor G4) flipping through DPP0's DMA and DECON0's shadow update instead of an SSPP and a CTL */
+	bool            fExynos;
+	volatile uint32_t * fDeconRegs;
+	uint32_t        fPanelFramesSeen;       /* (caiman) DECON0's frame counter at the last five-second line, and when */
+	uint64_t        fPanelFramesAt;
+	volatile uint32_t * fDmaRegs;
+	uint64_t        fExynosAddr;            /* the address flushed last */
+	uint32_t        fExynosStuck;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
 	 * and whether it is set for a scaled surface now (of what size and stride) */
@@ -617,6 +663,7 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void showAgain(const uint8_t * swap);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -645,6 +692,8 @@ public:
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
+	void exynosFlipStart(void);
+	bool exynosFlush(uint64_t address, bool wait);
 	unsigned flipBack(void);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
@@ -654,6 +703,7 @@ public:
 	void pipeUnscaled(void);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 public:
+	uint32_t shot(uint8_t * out, uint32_t room, uint32_t step);
 	void flipQuiesce(void);
 	virtual IOReturn configureReport(IOReportChannelList * channels, IOReportConfigureAction action, void * result,
 	    void * destination) APPLE_KEXT_OVERRIDE;
@@ -902,6 +952,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_deallocate(thread);
 	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
+	gShot = this;
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
@@ -1050,6 +1101,10 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	if (gFlip && board != NULL && board->name != NULL && strcmp(board->name, "caiman") == 0) {
+		exynosFlipStart();
+		return;
+	}
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1165,6 +1220,147 @@ IOMobileFramebuffer::flipStart(void)
 	}
 }
 
+/*
+ * (caiman) ADDRESS into DPP0's DMA and DECON0's shadow update asked for: taken at the panel's next frame start. With WAIT,
+ * waited for (25 ms, three of its refreshes at 120 Hz): whether it took and the frame counter went on.
+ */
+bool
+IOMobileFramebuffer::exynosFlush(uint64_t address, bool wait)
+{
+	const uint32_t frames = fDeconRegs[EXY_FRAME_CNT / 4];
+
+	__builtin_arm_dsb(0xf);         /* (the frame in memory before the DMA is told to fetch it) */
+	hakios_mmio_watch("DPP0 RDMA_BASEADDR_P0", EXY_DPP0_DMA_PA + EXY_RDMA_BASEADDR_P0);
+	fDmaRegs[EXY_RDMA_BASEADDR_P0 / 4] = (uint32_t) address;
+	hakios_mmio_watch("DECON0 SHD_REG_UP_REQ", EXY_DECON0_PA + EXY_SHD_REG_UP_REQ);
+	fDeconRegs[EXY_SHD_REG_UP_REQ / 4] = EXY_SHD_UP_BITS;
+	__builtin_arm_dsb(0xf);
+	hakios_mmio_watch(NULL, 0);
+	fExynosAddr = address;
+	if (!wait) {
+		return true;
+	}
+	for (uint32_t waited = 0; waited < 250; waited++) {
+		if (fDmaRegs[(EXY_DMA_SHD_OFFSET + EXY_RDMA_BASEADDR_P0) / 4] == (uint32_t) address &&
+		    (fDeconRegs[EXY_SHD_REG_UP_REQ / 4] & EXY_SHD_UP_BITS) == 0 && fDeconRegs[EXY_FRAME_CNT / 4] != frames) {
+			return true;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	return false;
+}
+
+/*
+ * (caiman) Flipping on Tensor G4: DPP0's DMA seen fetching the firmware's framebuffer, two more buffers of this kernel's below
+ * 4 GB (the DMA's base address is 32 bits), and a first flip seen taken with the panel's frames going on -- or the firmware's
+ * buffer back on the panel and flipping off. The window server's surfaces are not shown as they are (scanout): that wants
+ * DPP0's scaler, which is not set up here.
+ */
+void
+IOMobileFramebuffer::exynosFlipStart(void)
+{
+	size_t frame;
+	unsigned count = FLIP_BUFFERS;
+
+	if (vinfo.v_physaddr == 0) {
+		return;
+	}
+	fDeconRegs = (volatile uint32_t *) mapPhysical(EXY_DECON0_PA, 0x1000, kIOMapInhibitCache);
+	fDmaRegs = (volatile uint32_t *) mapPhysical(EXY_DPP0_DMA_PA, 0x1000, kIOMapInhibitCache);
+	if (fDeconRegs == NULL || fDmaRegs == NULL) {
+		IOLog("MiniIOMobileFramebuffer: flipping (Tensor): registers not mapped: off\n");
+		return;
+	}
+	{
+		const uint32_t global = fDeconRegs[EXY_GLOBAL_CON / 4];
+		const uint32_t fetched = fDmaRegs[EXY_RDMA_BASEADDR_P0 / 4], used = fDmaRegs[(EXY_DMA_SHD_OFFSET + EXY_RDMA_BASEADDR_P0) / 4];
+
+		printf("MiniIOMobileFramebuffer: flipping (Tensor): DECON0 GLOBAL_CON %#x frame %u, DPP0 fetches %#x (in use %#x), framebuffer %#llx\n",
+		    global, fDeconRegs[EXY_FRAME_CNT / 4], fetched, used, (unsigned long long) vinfo.v_physaddr);
+		if ((global & 3) != 3 || fetched != (uint32_t) vinfo.v_physaddr || used != fetched) {
+			printf("MiniIOMobileFramebuffer: flipping (Tensor): not as expected: off\n");
+			return;
+		}
+	}
+	frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
+	fFlipPhys[0] = vinfo.v_physaddr;
+	fFlipVirt[0] = fBase;
+	for (unsigned i = 1; i < count; i++) {
+		fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
+		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
+			/*
+			 * (HakiOS caiman, 2026-12-11) Every page of this kernel's own memory is above 4 GB (the loader's window), so the
+			 * allocation above never finds one below it. The loader's low DMA block (boot-args lowdma=, lowdma_mb=: below 4 GB,
+			 * kept for 32-bit DMA) has no other user on caiman (wifi=0, sound=0): the buffers are taken from its top, mapped
+			 * write-combining (pmap's hakios_normal_nc range, which makes that Normal non-cacheable memory, not Device).
+			 */
+			uint64_t low = 0;
+			uint32_t lowMB = 0;
+			OSSafeReleaseNULL(fFlipMemory[i]);
+			fFlipVirt[i] = NULL;
+			fFlipPhys[i] = 0;
+			if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && PE_parse_boot_argn("lowdma_mb", &lowMB, sizeof(lowMB)) &&
+			    low != 0 && (low & 0xfff) == 0 && (uint64_t) lowMB << 20 >= (uint64_t) (FLIP_BUFFERS - 1) * frame + (16ULL << 20) &&
+			    low + ((uint64_t) lowMB << 20) <= 0x100000000ULL) {
+				const uint64_t top = low + ((uint64_t) lowMB << 20);
+				const uint64_t at = top - (uint64_t) i * frame;
+				if (hakios_normal_nc_lo == 0 && hakios_normal_nc_hi == 0) {
+					hakios_normal_nc_lo = top - (uint64_t) (FLIP_BUFFERS - 1) * frame;
+					hakios_normal_nc_hi = top;
+				}
+				if (at >= hakios_normal_nc_lo && at + frame <= hakios_normal_nc_hi) {
+					fFlipVirt[i] = (uint8_t *) mapPhysical(at, frame, kIOMapWriteCombineCache);
+					fFlipPhys[i] = fFlipVirt[i] != NULL ? at : 0;
+				}
+				printf("MiniIOMobileFramebuffer: flipping (Tensor): buffer %u from the loader's low DMA block (%#llx, %u MB): %#llx, %s\n",
+				    i, (unsigned long long) low, lowMB, (unsigned long long) at, fFlipVirt[i] != NULL ? "mapped" : "not mapped");
+			}
+		}
+		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
+			printf("MiniIOMobileFramebuffer: flipping (Tensor): no %zu KB in one piece below 4 GB for buffer %u (%#llx)\n", frame >> 10, i,
+			    (unsigned long long) fFlipPhys[i]);
+			OSSafeReleaseNULL(fFlipMemory[i]);
+			fFlipVirt[i] = NULL;
+			fFlipPhys[i] = 0;
+			count = i;
+			break;
+		}
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			const volatile uint64_t * from = (const volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
+			volatile uint64_t * to = (volatile uint64_t *) (fFlipVirt[i] + (size_t) y * fRowBytes);
+
+			for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+				to[x] = from[x];
+			}
+		}
+	}
+	if (count < 2) {
+		printf("MiniIOMobileFramebuffer: flipping (Tensor): fewer than two buffers: off\n");
+		return;
+	}
+	fExynos = true;
+	/* the first flip, watched: to buffer 1 (the same picture), then back */
+	if (!exynosFlush(fFlipPhys[1], true)) {
+		printf("MiniIOMobileFramebuffer: flipping (Tensor): the first flip did not take in 25 ms (in use %#x, update %#x, frame %u): "
+		    "the firmware's buffer again, off\n", fDmaRegs[(EXY_DMA_SHD_OFFSET + EXY_RDMA_BASEADDR_P0) / 4],
+		    fDeconRegs[EXY_SHD_REG_UP_REQ / 4], fDeconRegs[EXY_FRAME_CNT / 4]);
+		exynosFlush(fFlipPhys[0], true);
+		fExynos = false;
+		return;
+	}
+	fFlipBytes = frame;
+	fFlipCount = count;
+	fFront = 1;
+	fPending = FLIP_NONE;
+	fScanoutOK = false;
+	printf("MiniIOMobileFramebuffer: flipping (Tensor): %u frames of %zu KB at %#llx %#llx %#llx through DPP0; the first flip took\n",
+	    count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
+	    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0));
+}
+
 /* a register of the scanout pipe written, watched for a bus that does not answer (board/adreno.c) */
 void
 IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * name)
@@ -1252,14 +1448,30 @@ IOMobileFramebuffer::flipSettle(void)
 		bool taken = false;
 
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
+			if (fExynos) {
+				taken = fDmaRegs[(EXY_DMA_SHD_OFFSET + EXY_RDMA_BASEADDR_P0) / 4] == (uint32_t) fExynosAddr &&
+				    (fDeconRegs[EXY_SHD_REG_UP_REQ / 4] & EXY_SHD_UP_BITS) == 0;
+			} else {
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
 			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
 			hakios_mmio_watch(NULL, 0);
+			}
 			if (!taken) {
 				delay_for_interval(100, NSEC_PER_USEC);
 			}
 		}
 		fStatFlushLate += !taken;
+		if (fExynos && !taken && ++fExynosStuck >= 8) {
+			/* (the panel's frames have stopped taking new addresses: the firmware's buffer, as it is, back for good) */
+			printf("MiniIOMobileFramebuffer: flipping (Tensor): 8 flips not taken: the firmware's buffer again, off\n");
+			exynosFlush(fFlipPhys[0], false);
+			fBase = fFlipVirt[0];
+			fFlipCount = 0;
+			fPending = FLIP_NONE;
+			loader_screen_shown(0);
+			return;
+		}
+		fExynosStuck = taken ? 0 : fExynosStuck;
 		if (fFrontSurface != NULL) {
 			OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
 			MiniIOSurfaceDrop(fFrontSurface);
@@ -1328,8 +1540,12 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
+	if (fExynos) {
+		exynosFlush(fFlipPhys[buffer], false);
+	} else {
 	pipeUnscaled();
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	}
 	fPending = buffer;
 	fPendingSurface = NULL;
 	fStatFlips++;
@@ -1449,7 +1665,7 @@ IOMobileFramebuffer::record(MiniIOSurface * s)
 	if (fFirstFrame == 0) {
 		fFirstFrame = now;
 	}
-	if (fRecBase == NULL || fRecDone || s->info.width < fWidth || s->info.height < fHeight) {
+	if (fRecBase == NULL || fRecDone || hakios_rec_frozen || s->info.width < fWidth || s->info.height < fHeight) {
 		return;
 	}
 	absolutetime_to_nanoseconds(now - fFirstFrame, &since_first);
@@ -2194,14 +2410,32 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fReportLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
+	MiniIOSurface * replaced[SWAP_LAYERS] = { };
+	uint32_t replacedFresh = 0;
+
 	fStatHeld += fSwapsWaiting >= swapQueue();
 	while (fSwapsWaiting >= swapQueue()) {
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
 		    fSwapsWaiting >= swapQueue()) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			fReportLost++;
-			IOLockUnlock(fSwapLock);
-			return;
+			if (fSwapsWaiting < 2) {
+				IOLockUnlock(fSwapLock);
+				return;
+			}
+			/*
+			 * Not this one: it is the newest, and when it is the last of an animation, losing it left the panel
+			 * half way for good. The newest of those waiting (not the one being shown) is replaced by it instead.
+			 */
+			unsigned newest = (fSwapFirst + fSwapsWaiting - 1) % SWAP_QUEUE;
+
+			replacedFresh = fSwapFresh[newest];
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				replaced[layer] = fSwapSurfaces[newest][layer];
+				fSwapSurfaces[newest][layer] = NULL;
+			}
+			fSwapsWaiting--;
+			break;
 		}
 	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
@@ -2236,7 +2470,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 
 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
 	}
-	fSwapFresh[slot] = set & ~cleared;
+	fSwapFresh[slot] = (set & ~cleared) | (replacedFresh & ~cleared);
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
 
@@ -2245,6 +2479,11 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (replaced[layer] != NULL) {
+			MiniIOSurfaceDrop(replaced[layer]);
+		}
+	}
 }
 
 void
@@ -2259,12 +2498,32 @@ IOMobileFramebuffer::presenter(void)
 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
 	MiniIOSurface * surfaces[SWAP_LAYERS];
 	bool bound = false;
+	unsigned again = SHOW_AGAIN_TIMES;      /* (none yet: nothing shown) */
+	static const uint32_t againMs[SHOW_AGAIN_TIMES] = { 100, 400, 1500 };
 
 	for (;;) {
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
+			/*
+			 * Still: the last frame is shown again, three times as things stay still (100 ms, 0.5 s, 2 s after it). A
+			 * last frame that went on the panel torn (bands late for the readout), or before the GPU's newest drawing of
+			 * its surfaces had come, stays so while nothing moves: the folders, alerts and menus left half drawn.
+			 */
+			if (gShowAgain && again < SHOW_AGAIN_TIMES) {
+				AbsoluteTime deadline;
+
+				clock_interval_to_deadline(againMs[again], kMillisecondScale, &deadline);
+				if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fSwapsWaiting == 0) {
+					again++;
+					IOLockUnlock(fSwapLock);
+					showAgain(swap);
+					IOLockLock(fSwapLock);
+				}
+				continue;
+			}
 			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
 		}
+		again = 0;
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		fShowFresh = fSwapFresh[fSwapFirst];
@@ -2283,11 +2542,115 @@ IOMobileFramebuffer::presenter(void)
 	}
 }
 
+/* The last swap shown, onto the panel again: its surfaces as they are now (any of them gone: not at all). */
+void
+IOMobileFramebuffer::showAgain(const uint8_t * swap)
+{
+	MiniIOSurface * surfaces[SWAP_LAYERS] = { };
+	bool whole = true;
+
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+
+		if (sid != 0 && (surfaces[layer] = MiniIOSurfaceCopy(sid)) == NULL) {
+			whole = false;
+		}
+	}
+	if (whole) {
+		fShowFresh = 0;
+		fAgain = true;
+		show(swap, surfaces);
+		fAgain = false;
+		fStatAgain++;
+	}
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL) {
+			MiniIOSurfaceDrop(surfaces[layer]);
+		}
+	}
+	MiniIOSurfaceClearKept();
+}
+
+/*
+ * (HakiOS caiman, 2026-12-10) The Mali GPU: its drawing is not tracked per surface (s->drawn is the Adreno path's, BoardGPU.cpp),
+ * so every frame went on the panel at once, the GPU part way through it: the last frame's picture showing through, flicker on swipes,
+ * icons missing in some frames. Now: a swap with no render-server submit since the frame before waits up to SWAP_NEW_MS for its
+ * drawing to reach the kernel, then for every queue of the render server's that has work running, up to SWAP_GPU_MS.
+ */
+void
+IOMobileFramebuffer::maliWait(void)
+{
+	uint64_t entries[3 * MALI_FENCE_CAP];
+	int n = -1;
+
+	if (!gMaliWait || mali_fence_take == NULL || mali_fence_done == NULL || mali_render_submits == NULL) {
+		return;
+	}
+	if (fShowFresh != 0 && !fAgain && mali_render_submits() == fMaliShownSubmits) {
+		for (unsigned waited = 0; waited < MALI_NEW_MS * 10 && mali_render_submits() == fMaliShownSubmits; waited++) {
+			IODelay(100);
+		}
+		fStatMaliNoWork += mali_render_submits() == fMaliShownSubmits;
+	}
+	fMaliShownSubmits = mali_render_submits();
+	for (unsigned tries = 0; tries < 200 && (n = mali_fence_take(entries, MALI_FENCE_CAP)) == -1; tries++) {
+		IODelay(50);
+	}
+	if (n == 0 || n == -1) {
+		if (n == 0 && mali_clean_caches != NULL) {
+			mali_clean_caches();
+		}
+		return;
+	}
+	const unsigned count = n == -2 ? ~0u : (unsigned) n;
+	uint64_t began = mach_absolute_time(), limit, now;
+	int done = 0;
+
+	nanoseconds_to_absolutetime((uint64_t) MALI_DONE_MS * NSEC_PER_MSEC, &limit);
+	fStatMaliWaits++;
+	for (unsigned spins = 0; (done = mali_fence_done(entries, count)) != 1; spins++) {
+		now = mach_absolute_time();
+		if (now - began > limit) {
+			break;
+		}
+		if (spins < 400) {
+			IODelay(25);            /* (a frame's last tiles: well under 10 ms) */
+		} else {
+			IOSleep(1);
+		}
+	}
+	/* (done: what the GPU wrote, out of its L2 into memory, where the processor reads it from) */
+	if (mali_clean_caches != NULL) {
+		mali_clean_caches();
+	}
+	if (done != 1) {
+		fStatMaliGaveUp++;
+		if (mali_fence_describe != NULL) {
+			mali_fence_describe(entries, count);
+		}
+	}
+}
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
+	maliWait();
+	/*
+	 * (caiman) The GPU's writes do not reach the processor's caches: lines of a surface read for the frame before stay there,
+	 * and were read again for this one -- the last frame's pieces, black lines. Every surface of the swap cleaned and
+	 * invalidated before it is read.
+	 */
+	if (gMaliWait && mali_fence_take != NULL) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurface * s = surfaces[layer];
+
+			if (s != NULL && s->kpixels != NULL && s->info.allocSize != 0) {
+				FlushPoC_DcacheRegion((vm_offset_t) s->kpixels, s->info.allocSize);
+			}
+		}
+	}
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
 	uint32_t layers = 0;
@@ -2330,7 +2693,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fShown[slot].drawn = s->drawn;
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+		/*
+		 * A frame the GPU is late with was dropped at once -- and when it was the last of an animation (an alert fading
+		 * in, a folder opening), nothing came after it: the panel kept the frame before, half way, until something else
+		 * moved. So it is dropped only for a newer swap that waits; with none, the GPU is waited for (SWAP_LAST_MS).
+		 */
+		bool late = surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS);
+
+		for (uint32_t more = 0; late && !fAgain && more < SWAP_LAST_MS / SWAP_GPU_MS; more++) {
+			IOLockLock(fSwapLock);
+			bool newer = fSwapsWaiting > 1;
+			IOLockUnlock(fSwapLock);
+			if (newer) {
+				break;
+			}
+			late = !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS);
+		}
+		if (late && fAgain) {
+			return;                 /* (shown again only as it stands: nothing of the queue is its) */
+		}
+		if (late) {
 			static unsigned unfinishedReports;
 
 			if (unfinishedReports < 4) {
@@ -2417,7 +2799,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 			absolutetime_to_nanoseconds(fSecStart, &start_ms);
 			start_ms /= NSEC_PER_MSEC;
-			IOLog("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
+			printf("fps: %llu.%03llu: %u frames, %u.%u a second while moving (%u in %llu ms), longest %u ms, %u over 20 ms, %u over 34\n",
 			    start_ms / 1000, start_ms % 1000, fSecFrames, moving_us ? (uint32_t) (fSecMovingFrames * 1000000ull / moving_us) : 0,
 			    moving_us ? (uint32_t) (fSecMovingFrames * 10000000ull / moving_us % 10) : 0, fSecMovingFrames, moving_us / 1000,
 			    fSecLongest, fSecLate, fSecLate2);
@@ -2650,15 +3032,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * Only now is the frame in the panel's memory: the swap after it may be handed over. Given back any
 	 * earlier, the window server would draw a frame more ahead of the panel than fb_queue says.
 	 */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
-	drawn = mach_absolute_time();
+	/* (recorded before the swap is handed back: after it the window server may draw its next frame into the same surface) */
 	if (recorded != NULL) {
 		record(recorded);
 	}
+	if (!fAgain) {
+		IOLockLock(fSwapLock);
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
+	}
+	drawn = mach_absolute_time();
 	fSwapsShown++;
 	if (gTouchLat) {
 		hakios_tl("tl: v %u ready %llu shown %llu done %llu composed %llu target %llu late %u lead %llu\n",
@@ -2686,16 +3071,36 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+		if (fDeconRegs != NULL) {
+			/* (caiman) the panel's own refreshes: DECON0's frame counter (a command-mode panel: a frame each TE) */
+			const uint32_t seen = fDeconRegs[EXY_FRAME_CNT / 4];
+			const uint64_t now = mach_absolute_time();
+			if (fPanelFramesAt != 0) {
+				uint64_t span;
+				absolutetime_to_nanoseconds(now - fPanelFramesAt, &span);
+				if (span != 0) {
+					printf("MiniIOMobileFramebuffer: panel: %u frames from DECON0 in %llu ms (%llu Hz)\n", seen - fPanelFramesSeen,
+					    span / NSEC_PER_MSEC, (uint64_t) (seen - fPanelFramesSeen) * NSEC_PER_SEC / span);
+				}
+			}
+			fPanelFramesSeen = seen;
+			fPanelFramesAt = now;
+		}
+		printf("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
-		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
+		printf("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
+		if (fStatMaliWaits || fStatMaliNoWork || fStatMaliGaveUp) {
+			printf("MiniIOMobileFramebuffer: mali: %u frames waited for the GPU, %u came with no new drawing in %u ms, %u not done after %u ms\n",
+			    fStatMaliWaits, fStatMaliNoWork, MALI_NEW_MS, fStatMaliGaveUp, MALI_DONE_MS);
+			fStatMaliWaits = fStatMaliNoWork = fStatMaliGaveUp = 0;
+		}
 		if (fFlipCount != 0) {
-			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
+			printf("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
 		}
@@ -3438,4 +3843,38 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		fb->detach(provider);
 	}
 	fb->release();
+}
+
+/*
+ * A look at the panel from user space (kern.hakios.fbshot, board/zuma_usb_net.c; the tool hkshot): every STEPth pixel
+ * of every STEPth row of the frame the panel shows, as the kernel last wrote it -- what is on the glass, glitches
+ * included. 8 bytes first (width, height), then BGRA rows. Says how many bytes it wrote (0: no panel, or no room).
+ */
+uint32_t
+IOMobileFramebuffer::shot(uint8_t * out, uint32_t room, uint32_t step)
+{
+	uint32_t w = fPanelWidth / step, h = fPanelHeight / step, need = 8 + w * h * 4;
+	const volatile uint8_t * base = fBase;
+
+	if (base == NULL || w == 0 || h == 0 || room < need) {
+		return 0;
+	}
+	memcpy(out, &w, 4);
+	memcpy(out + 4, &h, 4);
+	for (uint32_t y = 0; y < h; y++) {
+		const volatile uint32_t * row = (const volatile uint32_t *) (base + (uint64_t) y * step * fRowBytes);
+		uint32_t * dst = (uint32_t *) (out + 8 + (uint64_t) y * w * 4);
+
+		for (uint32_t x = 0; x < w; x++) {
+			dst[x] = row[x * step];
+		}
+	}
+	return need;
+}
+
+extern "C" uint32_t hakios_fb_shot(uint8_t * out, uint32_t room, uint32_t step);
+extern "C" uint32_t
+hakios_fb_shot(uint8_t * out, uint32_t room, uint32_t step)
+{
+	return gShot != NULL && step >= 1 && step <= 16 ? gShot->shot(out, room, step) : 0;
 }

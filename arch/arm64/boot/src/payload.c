@@ -11,6 +11,8 @@ struct payload_info {
 	uint64_t checkpoint;
 	uint64_t forced_base;
 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+	const uint8_t *resident_image;  /* "resident": a root image carried in the payload, put at the resident address */
+	uint64_t resident_image_size;
 	const uint8_t *identity;        /* which iPhone Darwin is told it runs on (identity_given.c), when the payload says */
 	uint32_t identity_size;
 	int usb_mode;
@@ -244,6 +246,9 @@ parse_payload(struct payload_info *pi, int verbose)
 		if (str_eq(name, "ramdisk")) {
 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
 			pi->ramdisk_size = e->size;
+		} else if (str_eq(name, "resident")) {
+			pi->resident_image = p + sizeof(*e);     /* md0 when there is a ramdisk too (that one is md1), as a resident image */
+			pi->resident_image_size = e->size;
 		} else if (str_eq(name, "kernel")) {
 			pi->kernel = p + sizeof(*e);
 			pi->kernel_size = e->size;

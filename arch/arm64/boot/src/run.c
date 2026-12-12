@@ -95,6 +95,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		resident_rd_size = pi.resident_rd;
 	}
+	if (pi.resident_image != NULL && pi.resident_image_size != 0) {
+		/* a phone without the resident loader (Google's fastboot boot, U-Boot): the payload carries the image */
+		uint64_t to = phys_base + RESIDENT_RD_OFFSET, from = (uint64_t)(uintptr_t)pi.resident_image;
+		if (RESIDENT_RD_OFFSET + pi.resident_image_size > win_size ||
+		    (to < from + pi.resident_image_size && from < to + pi.resident_image_size)) {
+			print("resident image of %x bytes: no room at %x: not started\n", pi.resident_image_size, to);
+			return 0;
+		}
+		memcpy((void *)to, pi.resident_image, pi.resident_image_size);
+		resident_rd_size = pi.resident_image_size;
+		print("resident image of %x bytes from the payload put at %x\n", resident_rd_size, to);
+	}
 	if (resident_rd_size != 0) {
 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
 		uint64_t res_size = (resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);

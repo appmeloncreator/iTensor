@@ -34,6 +34,8 @@
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on a raw UEFI Block I/O handle */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_WRITE_FAST 2u         /* a write of the data volume's: no flush, no read back (its file system flushes) */
+#define BLOCK_OP_FLUSH     3u          /* the device's write cache out to the flash, for the data volume's file system */
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own

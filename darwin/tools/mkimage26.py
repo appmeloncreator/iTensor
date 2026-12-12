@@ -120,6 +120,13 @@ METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Li
                   'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
+# (HakiOS caiman) METAL_UI=1: every user-interface .metallib beside the METAL=1 set (IconRendering's glass icons, CoreUI,
+# CoreImage, CoreMaterial3D, ...: about 100 MB), as the Galaxy A21s's iOS 27 port restores them for its Liquid Glass
+# compositor; machine learning's, the camera pipeline's and the avatar frameworks' stay out (METAL_UI=all: those too)
+METAL_UI = bool(os.environ.get('METAL_UI'))
+METAL_UI_SKIP = re.compile(r'(GESS\.framework|Morpheus\.framework|Espresso\.framework|CoreRE\.framework|AvatarKit\.framework|'
+                           r'PortraitFilters\.cifilter|GPUToolsReplay\.framework|RawCamera|CMImaging\.framework|'
+                           r'CorePhotogrammetry\.framework|DeepVideoProcessingCore\.framework|MPSNDArray\.framework|MPSNeuralNetwork\.framework)')
 # --metal is the image for the flash, with 8.4 GB of room (SYSTEM_END) rather than a RAM disk's: there the frameworks'
 # resources go in whole -- the machine-learning models, the .bin and .dat tables and whatever is bigger than SMALL,
 # which select-system.py leaves out for the RAM disk -- but for sound and video and other languages' strings (about
@@ -268,7 +275,7 @@ def selection(minimal):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
-                    (METAL and flash_resource(sel, rel)):
+                    (METAL and flash_resource(sel, rel)) or                     (METAL_UI and rel.endswith('.metallib') and (os.environ.get('METAL_UI') == 'all' or not METAL_UI_SKIP.search(rel))):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
                               ('app', 'System/Cryptexes/App/', ())):

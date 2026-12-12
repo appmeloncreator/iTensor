@@ -54,6 +54,7 @@
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
+#include "src/bigtext.c"         /* a run's summary in big letters on a phone's screen */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
@@ -117,6 +118,27 @@ efi_main(efi_handle image, efi_system_table *st)
 		console_fb_end = SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height;
 	}
 	print("platform %s\n", PLAT->name);
+	{
+		/* what U-Boot said of the storage (bootargs "uboot_ufs=...", its zpufs command): the loader's load options */
+		static const efi_guid li_guid = { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
+		struct {
+			uint32_t revision;
+			efi_handle parent;
+			void *system_table, *device, *file_path, *reserved;
+			uint32_t options_size;
+			const uint16_t *options;
+		} *li;
+		char text[128];
+		uint32_t n = 0;
+
+		if (!EFI_ERROR(BS->handle_protocol(IMAGE, &li_guid, (void **)&li)) && li->options != NULL) {
+			for (uint32_t i = 0; i < li->options_size / 2 && n < sizeof(text) - 1 && li->options[i]; i++) {
+				text[n++] = li->options[i] >= 32 && li->options[i] < 127 ? (char)li->options[i] : '?';
+			}
+		}
+		text[n] = 0;
+		print("uboot: %s\n", n ? text : "(said nothing)");
+	}
 
 	install_exception_hook();
 	wdt_arm();
@@ -148,8 +170,11 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	if (console_fb_end != 0) {
 		/* a phone whose only output is its screen: what the run left there stays up to be read (photographed) */
-		print("restarting in 3 minutes (power key: now)\n");
-		for (int i = 0; i < 1800; i++) {
+		/* held until the phone is turned off by hand (caiman: its user restarts it, nothing here does) */
+		print("held: turn the phone off (hold power) to restart\n");
+		flush_log();
+		big_summary(last_klog, last_klog_len);
+		for (;;) {
 			wdt_pet();
 			BS->stall(100000);
 		}

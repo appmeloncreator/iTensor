@@ -25,6 +25,8 @@
 #include <vm/vm_map_xnu.h>          /* xnu-12377 split the kernel-internal VM API into *_xnu.h */
 #include <vm/vm_shared_region.h>
 #include <vm/vm_shared_region_xnu.h>
+#include <vm/vm_map_internal.h>
+
 
 extern char *proc_name_address(struct proc *p);
 
@@ -36,6 +38,104 @@ static bool
 plausible_user_address(uint64_t address)
 {
 	return address >= 0x100000000ULL && address < MACH_VM_MAX_ADDRESS;
+}
+
+/*
+ * (caiman GPU bring-up) The first crash or abort of the window server (backboardd), kept for the GPU summary
+ * (ZumaMali.cpp mali_summary(), boot-arg kmali_stop): where, as "address = region start + offset (region size)",
+ * whatever systrace says. A mapped library's __TEXT starts its region, so the offset is the library's own address.
+ */
+char bb_crash[4][160];
+unsigned bb_crashes;
+
+static void
+bb_where(vm_map_t map, uint64_t address, char *out, size_t size)
+{
+	mach_vm_offset_ut start = address;
+	mach_vm_size_ut length = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+
+	if (vm_map_region(map, &start, &length, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS ||
+	    start > address) {
+		snprintf(out, size, "0x%llx", (unsigned long long)address);
+		return;
+	}
+	snprintf(out, size, "0x%llx=+0x%llx/%lluK", (unsigned long long)address,
+	    (unsigned long long)(address - start + info.offset),
+	    (unsigned long long)(length >> 10));
+}
+
+static void
+bb_capture(const char *kind, int exception, uint64_t code0, task_t task, const arm_saved_state_t *state, struct proc *proc)
+{
+	static const unsigned regs[] = { 0, 1, 2, 3, 8, 16 };
+	char pc[48], lr[48], r[3][48];
+	uint64_t frame[2], fp;
+	unsigned n = 0;
+
+	if (bb_crashes != 0 || proc == NULL || strcmp(proc_name_address(proc), "backboardd") != 0 || state == NULL ||
+	    !is_saved_state64(state)) {
+		return;
+	}
+	bb_crashes = 1;
+	bb_where(get_task_map(task), get_saved_state_pc(state), pc, sizeof(pc));
+	bb_where(get_task_map(task), get_saved_state_lr(state), lr, sizeof(lr));
+	{
+		vm_shared_region_t region = vm_shared_region_get(task);
+		uint32_t slide = 0;
+		uint64_t ra[10];
+
+		if (region != NULL) {
+			slide = region->sr_slide;
+			vm_shared_region_deallocate(region);
+		}
+		snprintf(bb_crash[0], sizeof(bb_crash[0]), "backboardd %s exc %d slide 0x%x pc 0x%llx lr 0x%llx", kind, exception, slide,
+		    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state));
+		(void)code0; (void)pc; (void)lr;
+		fp = (uint64_t)get_saved_state_fp(state);
+		for (int depth = 0; depth < 16 && n < 10 && plausible_user_address(fp) && (fp & 7) == 0; depth++) {
+			if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+				break;
+			}
+			ra[n++] = frame[1];
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		for (unsigned k = n; k < 10; k++) {
+			ra[k] = 0;
+		}
+		snprintf(bb_crash[1], sizeof(bb_crash[1]), "bb 1-5: %llx %llx %llx %llx %llx", ra[0], ra[1], ra[2], ra[3], ra[4]);
+		snprintf(bb_crash[3], sizeof(bb_crash[3]), "bb 6-10: %llx %llx %llx %llx %llx", ra[5], ra[6], ra[7], ra[8], ra[9]);
+	}
+	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+		uint64_t value = (uint64_t)get_saved_state_reg(state, regs[i]);
+		char text[100];
+		vm_size_t got = 0;
+
+		if (!plausible_user_address(value)) {
+			continue;
+		}
+		bzero(text, sizeof(text));
+		(void)copyinstr((user_addr_t)value, text, sizeof(text) - 1, &got);
+		bool printable = true;
+		for (unsigned c = 0; c < 8; c++) {
+			printable = printable && text[c] >= 0x20 && text[c] < 0x7f;
+		}
+		for (unsigned c = 8; c < sizeof(text); c++) {
+			if (text[c] < 0x20 || text[c] >= 0x7f) {
+				text[c] = 0;
+				break;
+			}
+		}
+		if (printable) {
+			snprintf(bb_crash[2], sizeof(bb_crash[2]), "backboardd x%u: \"%s\"", regs[i], text);
+			break;
+		}
+	}
 }
 
 /*
@@ -91,11 +191,18 @@ user_exception_trace(exception_type_t exception, mach_exception_data_t code, mac
 	task_t task;
 	struct proc *proc;
 
-	if (!user_exception_trace_enabled || thread != current_thread()) {
+	if (thread != current_thread()) {
 		return;
 	}
 	if (exception != EXC_BAD_ACCESS && exception != EXC_BAD_INSTRUCTION && exception != EXC_ARITHMETIC &&
 	    exception != EXC_BREAKPOINT) {
+		return;
+	}
+	if (get_threadtask(thread) != kernel_task) {
+		bb_capture("crash", exception, count > 0 ? (uint64_t)code[0] : 0, get_threadtask(thread), get_user_regs(thread),
+		    get_bsdtask_info(get_threadtask(thread)));
+	}
+	if (!user_exception_trace_enabled) {
 		return;
 	}
 	task = get_threadtask(thread);
@@ -176,6 +283,9 @@ user_abort_trace(void)
 	uint64_t frame[2], fp;
 	uint32_t slide = 0;
 
+	if (task != kernel_task) {
+		bb_capture("abort", 0, 0, task, state, proc);
+	}
 	if (task == kernel_task || state == NULL || !is_saved_state64(state) || !user_trace_allowed()) {
 		return;
 	}

@@ -67,6 +67,8 @@
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_WRITE_FAST 2u         /* a write of the data volume's: no flush, no read back (its file system flushes) */
+#define BLOCK_OP_FLUSH     3u          /* the device's write cache out to the flash, for the data volume's file system */
 
 /*
  * Where a write may go, and nowhere else: darwin, the port's own 20 GiB at the end of logical
@@ -376,8 +378,10 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		 * The data into the buffer and out of this core's cache before the request is raised:
 		 * core 0 drops its own lines of the buffer and hands it to UEFI's driver.
 		 */
-		memcpy(ufs_buffer, src, (size_t)bytes);
-		FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		if (bytes != 0) {       /* (a flush carries no data: a clean of 0 bytes is not "nothing" to FlushPoC_DcacheRegion) */
+			memcpy(ufs_buffer, src, (size_t)bytes);
+			FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		}
 		ufs_last_part = ~0u;
 	}
 	ufs_page->ask.part = part;
@@ -437,12 +441,12 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	if (status != 0) {
 		printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n",
 		    ufs_page->part[part].name, lba, lba + count - 1,
-		    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
+		    op == BLOCK_OP_READ ? "read" : op == BLOCK_OP_FLUSH ? "flush" : "write", (uint64_t)status);
 		ufs_errors++;
 		return EIO;
 	}
-	if (op == BLOCK_OP_WRITE) {
-		/* the loader has read the blocks back and found them the same */
+	if (op != BLOCK_OP_READ) {
+		/* (a write: the loader has written it -- and, for BLOCK_OP_WRITE, read the blocks back and found them the same) */
 		ufs_writes++;
 		ufs_write_bytes += bytes;
 		return 0;
@@ -653,8 +657,17 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  * which is slower and right. Nothing of Darwin waits on this but the writer itself: the data volume
  * is in memory (ramfs) and only its copy for the next boot is written here.
  */
+static int ufs_write_op(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len);
+
 static int
 ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	return ufs_write_op(BLOCK_OP_WRITE, part, offset, src, len);
+}
+
+/* (op BLOCK_OP_WRITE_FAST: the data volume's -- written, not flushed and read back; its file system asks for flushes) */
+static int
+ufs_write_op(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 {
 	uint64_t nbs, per;
 	int error = 0;
@@ -703,7 +716,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 			/* it did not go out after all: UEFI's driver must not be asked to ring */
 			error = EIO;
 		} else {
-			error = ufs_request(BLOCK_OP_WRITE, part, offset / nbs, count, NULL, src);
+			error = ufs_request(op, part, offset / nbs, count, NULL, src);
 		}
 		lck_mtx_unlock(&ufs_lock);
 		offset += count * nbs;
@@ -777,7 +790,7 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
 	}
 	if (error == ENXIO) {
-		error = ufs_write((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
+		error = ufs_write_op(BLOCK_OP_WRITE_FAST, (uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
 		ufs_write_restore();
 		ufs_var_loader_writes++;
 	}
@@ -791,12 +804,19 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 static int
 ufs_var_flush(void)
 {
-	int error = 0;
+	int error = ENXIO;
 
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_flush(ufs_var_lun);
 	}
-	/* (through the loader every write is flushed and read back before it is answered) */
+	if (error == ENXIO && ufs_ready && ufs_write_part >= 0) {
+		/* through the loader: its writes of the data volume are not flushed one by one (BLOCK_OP_WRITE_FAST); now they are */
+		lck_mtx_lock(&ufs_write_mtx);
+		lck_mtx_lock(&ufs_lock);
+		error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, 0, 0, NULL, ufs_buffer);
+		lck_mtx_unlock(&ufs_lock);
+		lck_mtx_unlock(&ufs_write_mtx);
+	}
 	if (error == 0) {
 		os_atomic_inc(&ufs_var_flushes, relaxed);
 	}
@@ -863,8 +883,27 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 	return error;
 }
 
+/*
+ * One request of the data volume's at a time, from buf_map() to buf_biodone(). The cluster layer cuts one write into
+ * several buffers over the same UPL, and buf_map() maps the whole UPL: with the workers serving two of them at once,
+ * the one that finished last committed (or aborted) the UPL and its pages were freed while the other still had them
+ * mapped -- pmap_assert_free ("Found at least one mapping ... is a Kernel CPU mapping") from ufs_serve, two minutes
+ * into the first boot with /private/var on the flash, with APFS and with HFS+ alike.
+ */
+static LCK_MTX_DECLARE(ufs_var_strategy_mtx, &ufs_lck_grp);
+
+static void ufs_var_strategy_locked(buf_t bp);
+
 static void
 ufs_var_strategy(buf_t bp)
+{
+	lck_mtx_lock(&ufs_var_strategy_mtx);
+	ufs_var_strategy_locked(bp);
+	lck_mtx_unlock(&ufs_var_strategy_mtx);
+}
+
+static void
+ufs_var_strategy_locked(buf_t bp)
 {
 	uint64_t offset = (uint64_t)buf_blkno(bp) * ufs_var_bsize, len = buf_count(bp), size = ufs_var_bytes();
 	caddr_t mapped;
@@ -919,8 +958,48 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
 		return ufs_var_flush();
-	default:
+	/* what newfs_hfs and HFS+ (bsd/hfs) ask of a disk besides: how big an I/O may be, and what kind of disk it is */
+	case DKIOCGETMAXBYTECOUNTREAD:
+	case DKIOCGETMAXBYTECOUNTWRITE:
+	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
+	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
+		*(uint64_t *)data = ufs_buffer_size;
+		return 0;
+	case DKIOCGETMAXSEGMENTCOUNTREAD:
+	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+		*(uint64_t *)data = ufs_buffer_size / 4096;
+		return 0;
+	case DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
+		*(uint64_t *)data = 4;
+		return 0;
+	case DKIOCGETMAXSEGMENTADDRESSABLEBITCOUNT:
+		*(uint64_t *)data = 64;
+		return 0;
+	case DKIOCGETFEATURES:          /* no unmap, no force unit access: a plain disk */
+	case DKIOCISVIRTUAL:
+	case DKIOCGETENCRYPTIONTYPE:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
+		return 0;
+	case DKIOCGETBASE:
+		*(uint64_t *)data = 0;
+		return 0;
+	case DKIOCGETCOMMANDPOOLSIZE:
+		*(uint32_t *)data = 1;
+		return 0;
+	case DKIOCGETIOMINSATURATIONBYTECOUNT:
+		*(uint32_t *)data = 128 * 1024;
+		return 0;
+	default: {
+		static int told;
+
+		if (told++ < 20) {
+			printf("ufs: /dev/ufs_darwin_var: ioctl %#lx ('%c' %lu) not answered\n", cmd, (char)((cmd >> 8) & 0xff), cmd & 0xff);
+		}
 		return ENOTTY;
+	}
 	}
 }
 

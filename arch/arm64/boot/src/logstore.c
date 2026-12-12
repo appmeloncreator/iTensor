@@ -103,16 +103,25 @@ static int hc_log_skips;                /* logs not written this run (said twice
 static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
 
+/* the last run's kernel log, for the summary on a phone's screen (bigtext.c) */
+static const char *last_klog;
+static uint64_t last_klog_len;
+
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
 	efi_block_io *bio = find_log_partition();
 
+	if (klog != NULL) {            /* (flush_log() writes again without one: the last kept) */
+		last_klog = klog;
+		last_klog_len = klog_len;
+	}
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
 		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
-		if (klog != NULL) {
+		/* (a phone: not echoed -- its binary bytes filled the screen; bigtext.c shows what matters) */
+		if (klog != NULL && console_fb_end == 0) {
 			print("\n== KERNEL LOG ==\n");
 			for (uint64_t i = 0; i < klog_len && i < sizeof(out_buf); i++) {      /* (as much as is staged, no more) */
 				put_char(klog[i]);

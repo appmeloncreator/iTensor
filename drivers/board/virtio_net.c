@@ -287,3 +287,6 @@ hakios_virtio_net_quiesce(void)
 		net_driven = false;
 	}
 }
+
+/* the Tensor phones USB cable as en0 (boot-arg usbnet=1): its own file, compiled with this one */
+#include "zuma_usb_net.c"

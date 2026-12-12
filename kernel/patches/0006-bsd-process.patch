@@ -1471,6 +1471,32 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -182,12 +182,22 @@ extern int vm_swapfile_create_thread_running;
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++/*
++ * (HakiOS) A board that can restart or power off through its firmware is told when a shutdown starts (caiman:
++ * bsd/dev/board/zuma_usb_net.c): it keeps a deadline, so that a shutdown that hangs on the way -- a restart from iOS
++ * froze the phone, 2026-12-11 -- still ends in the restart or power off that was asked for.
++ */
++void (*hakios_reboot_begin_hook)(int howto);
++
+ int
+ reboot_kernel(int howto, char *message)
+ {
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++	if (hakios_reboot_begin_hook != NULL && (howto & RB_PANIC) == 0) {
++		hakios_reboot_begin_hook(howto);
++	}
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);
+ 	}
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c

@@ -15,6 +15,50 @@ block_gpt_crc32(const uint8_t *p, uint64_t n)
 	return ~crc;
 }
 
+/*
+ * A partition the GPT fallback found is the port's own when the board's storage { } says so: on a board whose
+ * firmware gives out no EFI_PARTITION_INFO (caiman: HakiOS's U-Boot), the one partition the system image was written
+ * to, by name ("userdata"), place, size, unit and block size -- what block_is_darwin() checks, but for the GUIDs, which
+ * that board's file does not have (they are printed here, to be put in it). It is then listed a second time as
+ * "darwin", the partition var_store and the kernel write into; the stretch the image lies in stays below
+ * BLOCK_WRITE_FIRST, which every write is refused under.
+ */
+static int
+block_raw_own(const efi_partition_info *p, const efi_block_io *bio, const struct loader_block_part *bp)
+{
+	static const char name[] = "userdata";
+	const char *why = NULL;
+
+	for (unsigned i = 0; i < sizeof(name); i++) {
+		if (bp->name[i] != name[i]) {
+			return 0;
+		}
+	}
+	if (BLOCK_DARWIN_LAST == 0 || BLOCK_DARWIN_LAST < BLOCK_DARWIN_FIRST) {
+		why = "this board's file does not say which partition that is (storage { })";
+	} else if (p->start_lba != BLOCK_DARWIN_FIRST || p->end_lba != BLOCK_DARWIN_LAST) {
+		why = "it does not begin and end where it did";
+	} else if (bp->unit != 0) {
+		why = "it is not on the first logical unit";
+	} else if (bp->block_size != 4096) {
+		why = "its blocks are not 4096 bytes";
+	} else if (bio->media->read_only) {
+		why = "the firmware gives it out read only";
+	}
+	if (why != NULL) {
+		print("ufs: userdata: no write will be served: %s\n", why);
+		return 0;
+	}
+	{
+		const uint8_t *t = (const uint8_t *)&p->type_guid, *u = (const uint8_t *)&p->unique_guid;
+
+		print("ufs: userdata (type %x%x, unique %x%x) is the port's own: its blocks from %d on take writes, as \"darwin\"\n",
+		    *(const uint64_t *)t, *(const uint64_t *)(t + 8), *(const uint64_t *)u, *(const uint64_t *)(u + 8),
+		    (uint64_t)BLOCK_WRITE_FIRST);
+	}
+	return 1;
+}
+
 static uint64_t
 block_gpt_fallback(efi_block_io *bio, uint64_t unit, uint8_t lun)
 {
@@ -83,6 +127,18 @@ block_gpt_fallback(efi_block_io *bio, uint64_t unit, uint8_t lun)
 		block_bios[block_shared.parts++] = bio;
 		block_keep_last();
 		parts++;
+		if (block_write_requested && block_write_part < 0 && block_raw_own(p, bio, bp)) {
+			struct loader_block_part *own = &block_shared.part[block_shared.parts];
+			static const char darwin[] = "darwin";
+
+			*own = *bp;
+			memset(own->name, 0, sizeof(own->name));
+			memcpy(own->name, darwin, sizeof(darwin));
+			block_write_part = (int)block_shared.parts;
+			block_bios[block_shared.parts++] = bio;
+			block_keep_last();
+			parts++;
+		}
 	}
 	print("ufs: GPT fallback: %d partitions from raw Block I/O\n", parts);
 	return parts;
@@ -119,6 +175,8 @@ block_start(void)
 				continue;
 			}
 			units[nunits].bio = bio;
+			print("ufs: Block I/O unit %d: %d blocks of %d\n", nunits, bio->media->last_block + 1,
+			    (uint64_t)bio->media->block_size);
 			units[nunits].path = NULL;
 			units[nunits].path_bytes = 0;
 			units[nunits].lun = 0xff;
@@ -132,6 +190,7 @@ block_start(void)
 			nunits++;
 		}
 	}
+	print("ufs: %d whole-device Block I/O units from the firmware\n", nunits);
 	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
 		/* Keep storage usable on firmware that publishes only whole-device Block I/O handles. */
 		for (uint64_t u = 0; u < nunits && block_shared.parts + nunits < BLOCK_MAX_PARTS; u++) {
@@ -367,7 +426,11 @@ block_poll(void)
 	started = READ_SYSREG(CNTVCT_EL0);
 	bytes = 0;
 	/* (bounded by what this core listed, not by what the shared page says now) */
-	if (part < block_parts_kept && block_part_kept[part].block_size != 0 && count != 0 &&
+	if (op == BLOCK_OP_FLUSH && part < block_parts_kept && block_part_kept[part].block_size != 0 &&
+	    block_write_part >= 0 && part == (uint32_t)block_write_part && hc_list_is_uefis()) {
+		/* the data volume's file system says its writes so far must be on the flash: the device's cache out */
+		s = block_bios[part]->flush_blocks(block_bios[part]);
+	} else if (part < block_parts_kept && block_part_kept[part].block_size != 0 && count != 0 &&
 	    count <= BLOCK_BUFFER_SIZE / block_part_kept[part].block_size &&
 	    lba < block_part_kept[part].blocks && count <= block_part_kept[part].blocks - lba) {
 		efi_block_io *bio = block_bios[part];
@@ -388,9 +451,8 @@ block_poll(void)
 				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 			}
-		} else if (op == BLOCK_OP_WRITE) {
-			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
-			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
+		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST) {
+			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
 				/* not darwin, or not past what the build writes from the computer: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of partition %d: REFUSED\n", count, lba, part);
@@ -405,20 +467,27 @@ block_poll(void)
 				 * which the kernel does not need: it has the data.
 				 */
 				uint32_t want;
+				/* (a partition of the GPT fallback: its Block I/O is the whole unit's, so at the partition's place) */
+				uint64_t io_lba = lba + ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) ?
+				    block_part_kept[part].start_lba : 0);
 
 				flush_dcache((uint64_t)(uintptr_t)block_buffer,
 				    (uint64_t)(uintptr_t)block_buffer + bytes);
 				want = ufs_crc32(block_buffer, bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
-				if (!EFI_ERROR(s)) {
+				if (io_lba > bio->media->last_block || count > bio->media->last_block + 1 - io_lba) {
+					s = 0x8000000000000002ULL;
+				} else {
+					s = bio->write_blocks(bio, bio->media->media_id, io_lba, bytes, block_buffer);
+				}
+				if (!EFI_ERROR(s) && op == BLOCK_OP_WRITE) {
 					/*
 					 * (out of the device's own cache first, and its answer taken: a flush that failed and a read
 					 * back from that cache would have said "written" of blocks that are not on the flash)
 					 */
 					s = bio->flush_blocks(bio);
 				}
-				if (!EFI_ERROR(s)) {
-					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				if (!EFI_ERROR(s) && op == BLOCK_OP_WRITE) {
+					s = bio->read_blocks(bio, bio->media->media_id, io_lba, bytes, block_buffer);
 					flush_dcache((uint64_t)(uintptr_t)block_buffer,
 					    (uint64_t)(uintptr_t)block_buffer + bytes);
 					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {

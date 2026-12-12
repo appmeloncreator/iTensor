@@ -44,10 +44,14 @@ JOBS=${JOBS-"
 # image on /hakios and starts init): static, without libc or dyld (libmini)
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+# ld64.lld (no Apple ld64 here) ignores -static: unslid pointers, classic fixups, then darwin/tools/machostatic.py
+# writes the program as ld64 -static would (no dyld, LC_UNIXTHREAD)
+LD="$LD -Wl,-no_pie -Wl,-no_fixup_chains"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 for prog in init stage0 child var_store; do
 	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	python3 "$RN/tools/machostatic.py" "$OBJ/$prog"
 done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
@@ -64,6 +68,12 @@ pac_strip "$OBJ/xtra_fetch"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
+# the phone into fastboot (or restarted) from a shell, no buttons: kern.hakios.reboot (darwin/userland/hkreboot.c)
+$DYN -Wall -o "$OBJ/hkreboot" "$RN/userland/hkreboot.c"
+pac_strip "$OBJ/hkreboot"
+# the panel as shown, for a look over SSH (darwin/userland/hkshot.c; kern.hakios.fbshot)
+$DYN -Wall -o "$OBJ/hkshot" "$RN/userland/hkshot.c"
+pac_strip "$OBJ/hkshot"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
@@ -112,6 +122,8 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
+cp "$OBJ/hkreboot" "$T/bin/hkreboot"
+cp "$OBJ/hkshot" "$T/bin/hkshot"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
@@ -251,7 +263,13 @@ cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.
 if [ -f "$OBJ/HakiosMetal" ]; then
 	mkdir -p "$T/lib/HakiosMetal.bundle"
 	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
-	cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	if [ -f "$OBJ/HakiosMetal.plist" ]; then
+		cp "$OBJ/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"   # MaliMetal's plug-in under this name
+	else
+		cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	fi
+	# its Vulkan driver beside it (PanVK, for MaliMetal's plug-in: it opens libvulkan_panfrost.dylib from its own bundle)
+	[ ! -f "$OBJ/libvulkan_panfrost.dylib" ] || cp "$OBJ/libvulkan_panfrost.dylib" "$T/lib/HakiosMetal.bundle/"
 	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
 fi
 
@@ -596,7 +614,9 @@ cat > $T/etc/rc.jobs <<'EOF'
 /bin/ps -A
 EOF
 fi
-# (first: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
+# (first, when the SSH server and this machine's keys are in the image: the server, on every interface -- Wi-Fi's
+#  or the USB cable's en0 with boot-arg usbnet=1 (ssh root@169.254.7.2) -- so a shell is there whatever the list does)
+# (then: /private/var saved as the run ends, with boot-arg var_store=1; without it var_store ends at once)
 # (then the package manager's prefix made ready, as 16.5's job lists did: prep.sh runs usr/libexec/firmware, which puts
 #  "firmware 27.2" and the cy+ packages into dpkg's database -- what most tweaks depend on ("Depends: firmware (>= 15.0)"),
 #  and which no job of iOS 27 ran, so apt called every such package not installable -- and registers the prefix's own
@@ -606,7 +626,9 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+# CPU_CLOCKS (default on): hkreboot clocks, the A720s to 1.8 GHz and the X4 to 2.0 GHz through ACPM (kern.hakios.cpufreq_req, board/zuma_usb_net.c);
+# the boot loader leaves them at about 1.1 GHz. Moderate on purpose: nothing throttles them for heat yet. CPU_CLOCKS=0 leaves them.
+{ [ -f "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/authorized_keys" ] && echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; [ -n "${CPU_CLOCKS:-1}" ] && [ "${CPU_CLOCKS:-1}" != 0 ] && echo "/hakios/bin/hkreboot clocks"; echo "/hakios/bin/var_store watch ${VAR_SAVE_SECS:-} ${VAR_SAVE_ONCE:-} &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

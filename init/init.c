@@ -1150,6 +1150,83 @@ out:
 	return ok;
 }
 
+/*
+ * var_hfs=1: /private/var on the flash as Apple's own HFS+ (bsd/hfs, as Jesvi-iOS carries it into its kernel): a
+ * case-sensitive journaled volume (HFSX) on the same stretch of darwin as var_apfs's (/dev/ufs_darwin_var). The
+ * first time, that stretch has no HFSX header: iOS's own /sbin/newfs_hfs makes the volume there, once. Then the
+ * store's last archive is moved in (restore_var, as for var_apfs). A volume that does not mount leaves the memory
+ * filesystem, as before.
+ */
+struct hfs_args {                       /* struct hfs_mount_args (bsd/hfs/hfs_mount.h), as mount_hfs passes it */
+	const char *fspec;
+	unsigned hfs_uid, hfs_gid;
+	unsigned short hfs_mask;
+	unsigned hfs_encoding;
+	int tz_minuteswest, tz_dsttime;
+	int flags;
+	int journal_tbuffer_size, journal_flags, journal_disable;
+};
+
+/* the volume header at 1024: "HX", version 5 (HFSX, case-sensitive) */
+static int
+var_hfs_there(void)
+{
+	static unsigned char block[4096] __attribute__((aligned(4096)));
+	int fd = open(VAR_APFS_RAW, O_RDONLY, 0), ok;
+
+	if (fd < 0) {
+		return -1;
+	}
+	ok = pread(fd, block, sizeof(block), 0) == (ssize_t)sizeof(block) && block[1024] == 'H' && block[1025] == 'X' &&
+	    block[1026] == 0 && block[1027] == 5;
+	close(fd);
+	return ok;
+}
+
+static int
+mount_var_hfs(void)
+{
+	const char *wanted = boot_arg("var_hfs");
+	struct hfs_args args = {
+		.fspec = VAR_APFS_DEV, .hfs_uid = ~0u, .hfs_gid = ~0u, .hfs_mask = 0xffff, .hfs_encoding = ~0u,
+	};
+	int there;
+
+	if (wanted == NULL || strcmp(wanted, "1") != 0) {
+		return 0;
+	}
+	there = var_hfs_there();
+	if (there < 0) {
+		printf("  %s cannot be read (%s): a memory filesystem instead\n", VAR_APFS_RAW, strerror(errno));
+		return 0;
+	}
+	if (!there) {
+		char *argv[] = { (char *)"/sbin/newfs_hfs", (char *)"-J", (char *)"-s", (char *)"-b", (char *)"4096",
+			         (char *)"-v", (char *)"Data", (char *)VAR_APFS_RAW, NULL };
+		int status = 0;
+		pid_t pid;
+
+		printf("  no HFS+ volume on %s yet: newfs_hfs makes one (once)\n", VAR_APFS_RAW);
+		pid = fork();
+		if (pid == 0) {
+			execve(argv[0], argv, environ);
+			printf("  %s: %s\n", argv[0], strerror(errno));
+			_exit(127);
+		}
+		if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+		    var_hfs_there() != 1) {
+			printf("  newfs_hfs did not make the volume (status %d): a memory filesystem instead\n", status);
+			return 0;
+		}
+	}
+	if (mount("hfs", "/private/var", 0, &args) != 0) {
+		printf("  mount %s (HFS+) on /private/var: %s -- a memory filesystem instead\n", VAR_APFS_DEV, strerror(errno));
+		return 0;
+	}
+	var_is_apfs = 1;                /* (on the flash: what var_apfs's volume is, for the rest of init) */
+	return 1;
+}
+
 static int
 mount_var_apfs(void)
 {
@@ -1180,7 +1257,10 @@ mount_writable(void)
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	if (mount_var_apfs()) {
+	if (mount_var_hfs()) {
+		ok = 1;
+		check(ok, "mount the data volume (HFS+ on the flash, read-write) on /private/var");
+	} else if (mount_var_apfs()) {
 		ok = 1;
 		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
 	} else {

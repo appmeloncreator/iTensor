@@ -223,7 +223,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    }
 
    unsigned build_id_len = build_id_length(note);
+#ifdef __APPLE__
+   /* A Mach-O LC_UUID is 16 bytes; copy_build_id_to_sha1() pads it to a SHA-1. */
+   if (build_id_len < 16) {
+#else
    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
+#endif
       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
                           "build-id too short.  It needs to be a SHA");
    }
@@ -325,3 +330,14 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
 {
    return panvk_GetInstanceProcAddr(instance, pName);
 }
+
+#ifdef __APPLE__
+/* There is no Khronos loader on iOS: a consumer that opens a Vulkan library by path (the metal2vulkan runtime behind the native Metal
+ * device) opens this one and looks up the loader's entry point. PanVK is the only driver there, so the loader's entry is its own. */
+PUBLIC
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr(VkInstance instance, const char *pName)
+{
+   return panvk_GetInstanceProcAddr(instance, pName);
+}
+#endif

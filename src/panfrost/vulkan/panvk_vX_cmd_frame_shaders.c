@@ -779,6 +779,14 @@ static bool
 always_load(const struct pan_fb_load *load,
             const struct panvk_frame_shader_key *key)
 {
+   /* PANVK_PRELOAD_ALWAYS=1 (diagnostics): preload every tile of the render area, not
+    * only the tiles a primitive intersects. */
+   static int force = -1;
+   if (force < 0)
+      force = getenv("PANVK_PRELOAD_ALWAYS") != NULL;
+   if (force)
+      return true;
+
    for (unsigned rt = 0; rt < PAN_MAX_RTS; rt++) {
       if (pan_fb_shader_key_target_written(&key->key.rts[rt]) &&
           load->rts[rt].always)

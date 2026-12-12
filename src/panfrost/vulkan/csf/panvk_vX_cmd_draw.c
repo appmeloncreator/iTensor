@@ -2466,7 +2466,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
 
    if (fs) {
-      out->rt_written = color_attachment_written_mask(fs, &dyns->cal);
+      out->rt_written = color_attachment_effective_written_mask(fs, dyns);
       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
                                  fs->info.fs.can_discard || alpha_to_coverage;
@@ -2505,7 +2505,9 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             VK_IMAGE_ASPECT_COLOR_BIT;
 
          cfg.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+            fs->info.fs.can_fpk &&
+            (!cmdbuf->state.gfx.render.fpk_needs_all_rts ||
+             !(rt_mask & ~out->rt_written)) &&
             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
 
@@ -2665,7 +2667,10 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    bool dcd2_dirty = fs_user_dirty(cmdbuf) ||
                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
-                     dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP);
+                     dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
+                     /* the written mask leaves out the masked-off attachments */
+                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+                     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES);
 #if PAN_ARCH >= 13
    dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
@@ -2709,6 +2714,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       gfx_state_dirty(cmdbuf, IDVS) ||
       gfx_state_dirty(cmdbuf, OQ) || dcd2_dirty;
    bool dcd1_dirty = dyn_gfx_state_dirty(cmdbuf, MS_RASTERIZATION_SAMPLES) ||
+                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
+                     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
                      dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
                      /* line mode needs primitive topology */
                      dyn_gfx_state_dirty(cmdbuf, RS_LINE_MODE) ||
@@ -3733,6 +3740,7 @@ panvk_per_arch(cmd_inherit_render_state)(
    memset(&render->z_attachment, 0, sizeof(render->z_attachment));
    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
    cmdbuf->state.gfx.render.bound_attachments = 0;
+   render->fpk_needs_all_rts = panvk_fpk_needs_all_rts_from_env();
 
    render->view_mask = inheritance_info->viewMask;
    render->layer_count = inheritance_info->viewMask ?

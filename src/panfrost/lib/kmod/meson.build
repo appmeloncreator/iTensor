@@ -16,6 +16,9 @@ if with_panfrost_vdrm
   libpankmod_lib_link_with += libvdrm
 endif
 
+if host_machine.system() == 'darwin'
+  libpankmod_lib_code = ['pan_kmod.c', 'panthor_kmod.c']
+endif
 libpankmod_lib_files = files(libpankmod_lib_code)
 
 libpankmod_lib = static_library(

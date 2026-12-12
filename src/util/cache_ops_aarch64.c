@@ -26,12 +26,34 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 static uint32_t
 get_ctr_el0(void)
 {
+#ifdef __APPLE__
+   /* (HakiOS caiman) XNU does not let user code read CTR_EL0 (SCTLR_EL1.UCT is off: the read is an undefined
+    * instruction, which killed backboardd). The same fields from the kernel's hw.cachelinesize: CWG and DminLine
+    * are log2 of the line in 4-byte words. */
+   static uint32_t value;
+   if (value == 0) {
+      uint64_t line = 64;
+      size_t size = sizeof(line);
+      if (sysctlbyname("hw.cachelinesize", &line, &size, NULL, 0) != 0 || line < 16 || (line & (line - 1)))
+         line = 64;
+      uint32_t words_log2 = 0;
+      while ((4u << words_log2) < line)
+         words_log2++;
+      value = (words_log2 << 24) | (words_log2 << 16) | words_log2;
+   }
+   return value;
+#else
    uint32_t ctr_el0;
    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
    return ctr_el0;
+#endif
 }
 
 static uint32_t

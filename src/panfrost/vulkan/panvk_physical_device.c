@@ -77,7 +77,12 @@ create_kmod_dev(struct panvk_physical_device *device,
                 const struct panvk_instance *instance, drmDevicePtr drm_device)
 {
    const char *path = drm_device->nodes[DRM_NODE_RENDER];
+#ifdef __APPLE__
+   /* No device node on Darwin: the libdrm shim hands out an fd bound to the Mali IOKit user client. */
+   int fd = drm_darwin_open_render();
+#else
    int fd = open(path, O_RDWR | O_CLOEXEC);
+#endif
    if (fd < 0) {
       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
                           "failed to open device '%s'", path);
@@ -110,6 +115,14 @@ get_drm_device_ids(struct panvk_physical_device *device,
                    const struct panvk_instance *instance,
                    drmDevicePtr drm_device)
 {
+#ifdef __APPLE__
+   /* The shim's "render node" is not a file, there is no st_rdev to report. */
+   device->drm.render_rdev = 0;
+   device->drm.primary_rdev = 0;
+   (void)drm_device;
+   (void)instance;
+   return VK_SUCCESS;
+#else
    struct stat st;
 
    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
@@ -129,6 +142,7 @@ get_drm_device_ids(struct panvk_physical_device *device,
    }
 
    return VK_SUCCESS;
+#endif
 }
 
 static void
@@ -454,7 +468,6 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    switch (arch) {
    case 6:
    case 7:
-   case 11:
    case 14:
       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
@@ -466,6 +479,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       break;
 
    case 10:
+   case 11:   /* (HakiOS caiman: the Pixel 9 Pro's Mali-G715, v11, run without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER) */
    case 12:
    case 13:
       break;
@@ -501,7 +515,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       /* XXX: Make dri options for thoses */
       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
       device->csf.tiler.initial_chunks = 5;
-      device->csf.tiler.max_chunks = 64;
+      device->csf.tiler.max_chunks = 64;   /* (HakiOS caiman: the 32 MB Darwin cap left frames partly drawn on the G715) */
    }
 
    if (arch != 10)
@@ -953,7 +967,12 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
    if (fmt.bind & PAN_BIND_DEPTH_STENCIL)
       features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   if (features != 0)
+   /* Block-compressed formats stay off the host copy path: on the Mali-G610 the
+    * CPU store into an ASTC 6x6 image's smaller mip levels (7x7 texels, 2x2
+    * blocks) ran past the end of the memory mapping (SIGSEGV in memmove,
+    * AegirPoster's atlas, gpu38); they are copied by a command like any other
+    * image that has no host transfer feature. */
+   if (features != 0 && !util_format_is_compressed(pfmt))
       features |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
 
    return features;
@@ -1254,6 +1273,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
 
    }
 
+
    VkSubpassResolvePerformanceQueryEXT *subpass_resolve_perf = vk_find_struct(
       pFormatProperties->pNext, SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
    if (subpass_resolve_perf) {
@@ -1533,6 +1553,41 @@ panvk_get_external_image_format_properties(
    VkExternalMemoryHandleTypeFlagBits handleType,
    VkExternalMemoryProperties *external_properties)
 {
+#ifdef __APPLE__
+   /* VK_EXT_external_memory_host: a linear 2D image can be bound to the
+    * caller's own pages (the Metal front end's textures over IOSurfaces and
+    * no-copy buffers), so the framebuffer is rendered in place instead of
+    * through a shadow image copied in and out around every pass. Import only,
+    * and only for a linear layout: the pages hold the caller's rows, at the
+    * driver's pitch (VK_IMAGE_TILING_LINEAR) or at the caller's
+    * (DRM_FORMAT_MOD_LINEAR with an explicit plane layout). */
+   if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
+         vk_find_struct_const(
+            pImageFormatInfo->pNext,
+            PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+      const bool linear_layout =
+         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+         (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+          mod_info && mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
+
+      if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D || !linear_layout) {
+         return panvk_errorf(
+            physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "host allocations back only linear 2D images (VkImageTiling(%d))",
+            pImageFormatInfo->tiling);
+      }
+
+      *external_properties = (VkExternalMemoryProperties){
+         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+         .exportFromImportedHandleTypes = 0,
+         .compatibleHandleTypes =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+      };
+      return VK_SUCCESS;
+   }
+#endif
+
    const VkExternalMemoryHandleTypeFlags supported_handle_types =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -1879,6 +1934,23 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
                                            pExternalBufferProperties);
       return;
    }
+
+#ifdef __APPLE__
+   /* VK_EXT_external_memory_host: a buffer can be bound to the caller's own pages (the
+    * Metal front end's newBufferWithBytesNoCopy:). Import only; the handle type has no
+    * export, and it is compatible with nothing but itself. */
+   if (pExternalBufferInfo->handleType ==
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+      pExternalBufferProperties->externalMemoryProperties =
+         (VkExternalMemoryProperties){
+            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+            .exportFromImportedHandleTypes = 0,
+            .compatibleHandleTypes =
+               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+         };
+      return;
+   }
+#endif
 
    const VkExternalMemoryHandleTypeFlags supported_handle_types =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |

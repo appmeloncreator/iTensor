@@ -95,6 +95,33 @@ panvk_AllocateMemory(VkDevice _device,
    if (fd_info && !fd_info->handleType)
       fd_info = NULL;
 
+#ifdef __APPLE__
+   /* VK_EXT_external_memory_host: a BO over the caller's own pages. */
+   const VkImportMemoryHostPointerInfoEXT *host_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+
+   if (host_info && !host_info->handleType)
+      host_info = NULL;
+
+   if (host_info) {
+      if (host_info->handleType !=
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+          (((uintptr_t)host_info->pHostPointer | pAllocateInfo->allocationSize) &
+           4095)) {
+         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         goto err_destroy_mem;
+      }
+
+      mem->bo = pan_kmod_bo_import_host(device->kmod.dev,
+                                        (void *)host_info->pHostPointer,
+                                        pAllocateInfo->allocationSize);
+      if (!mem->bo) {
+         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+         goto err_destroy_mem;
+      }
+   } else
+#endif
    if (fd_info) {
       assert(
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
@@ -447,6 +474,35 @@ panvk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    *pFd = prime_fd;
    return VK_SUCCESS;
 }
+
+#ifdef __APPLE__
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_GetMemoryHostPointerPropertiesEXT(
+   VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   const struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(device->vk.physical);
+
+   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       ((uintptr_t)pHostPointer & 4095))
+      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   /* The imported pages keep the owner's CPU mapping; the importer cleans and
+    * invalidates its own caches around the GPU's use (as an IOSurface's owner
+    * does), so they are offered as the host-visible coherent types. */
+   pMemoryHostPointerProperties->memoryTypeBits = 0;
+   for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
+      const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+      if ((phys_dev->memory.types[i].propertyFlags & want) == want)
+         pMemoryHostPointerProperties->memoryTypeBits |= 1u << i;
+   }
+   return VK_SUCCESS;
+}
+#endif
 
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_GetMemoryFdPropertiesKHR(VkDevice _device,

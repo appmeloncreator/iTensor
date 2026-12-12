@@ -811,6 +811,10 @@ if system_has_kms_drm
       'amdgpu' : _libdrm_checks['amdgpu']['enabled'].to_string('enabled', 'disabled'),
     },
   )
+elif host_machine.system() == 'darwin' and with_panfrost_vk
+  # Darwin: PanVK talks Panthor ioctls and DRM syncobjs, which we serve from a userspace libdrm shim
+  # (darwin-drm) in front of the Mali IOKit user client. Found through the cross file's pkg-config.
+  dep_libdrm = dependency('libdrm', required : true)
 else
   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
   # dependencies (such as vk-runtime) linking to it

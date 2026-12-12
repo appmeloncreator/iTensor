@@ -10,6 +10,9 @@
 #error "PAN_ARCH must be defined"
 #endif
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "panvk_blend.h"
 #include "panvk_cmd_desc_state.h"
 #include "panvk_cmd_query.h"
@@ -52,6 +55,22 @@ struct panvk_resolve_attachment {
    struct panvk_image_view *dst_iview;
 };
 
+/* PANVK_FPK=bound: a draw may kill the fragments of earlier draws (forward pixel kill, FPK) only if it writes every
+ * color attachment that is bound, which is what this driver used to require of every draw. Without it a draw that
+ * leaves a bound attachment unwritten may kill too. On a Mali-G610 a fragment kills an earlier one only when its draw
+ * writes at least the attachments the earlier fragment's draw writes, so nothing a killed fragment wrote to an
+ * attachment the killer leaves alone is lost (measured for every pair of write sets of two attachments: a heavy draw
+ * writing attachment 1 survives four fills that write attachment 0 only, and those fills kill each other).
+ * Core Animation's passes bind a memoryless, write-masked second color attachment next to the one they fill, and with
+ * the old rule every one of their overdrawn opaque fills was shaded. */
+static inline bool
+panvk_fpk_needs_all_rts_from_env(void)
+{
+   const char *v = getenv("PANVK_FPK");
+
+   return v && !strcmp(v, "bound");
+}
+
 struct panvk_rendering_state {
    VkRenderingFlags flags;
    uint32_t layer_count;
@@ -59,6 +78,9 @@ struct panvk_rendering_state {
    enum u_tristate first_provoking_vertex;
 
    enum vk_rp_attachment_flags bound_attachments;
+
+   /* PANVK_FPK=bound, read when the render pass instance begins (see panvk_fpk_needs_all_rts_from_env) */
+   bool fpk_needs_all_rts;
    struct {
       struct panvk_image_view *iviews[MAX_RTS];
       /* If non-null, preload_iviews[i] overrides iviews[i] for preloads. */
@@ -486,6 +508,30 @@ color_attachment_written_mask(
    }
 
    return catt_written_mask;
+}
+
+/* The color attachments a draw writes: those its fragment shader writes, less the
+ * ones its blend state masks off (colorWriteMask 0, or color writes disabled).
+ * A masked-off attachment written by the shader is claimed in the draw's render
+ * target mask (DCD flags 1, 2) and so counts as written to the hardware's tile
+ * tracking though its blend descriptor is OFF: a tile the draw fully covers then
+ * left that attachment's tile buffer as it was before the draw, which for a
+ * preload that skips such tiles is unloaded memory (zero): the tile stores out black. */
+static inline uint32_t
+color_attachment_effective_written_mask(
+   const struct panvk_shader_variant *fs,
+   const struct vk_dynamic_graphics_state *dyns)
+{
+   uint32_t mask = color_attachment_written_mask(fs, &dyns->cal);
+   const struct vk_color_blend_state *cb = &dyns->cb;
+
+   for (uint32_t i = 0; i < MAX_RTS && i < cb->attachment_count; i++) {
+      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask)
+         mask &= ~BITFIELD_BIT(i);
+   }
+
+   return mask;
 }
 
 static inline uint32_t

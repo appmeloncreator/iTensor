@@ -616,6 +616,7 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
    memset(&render->fb, 0, sizeof(render->fb));
    render->bound_attachments = 0;
+   render->fpk_needs_all_rts = panvk_fpk_needs_all_rts_from_env();
 
    const VkMultisampledRenderToSingleSampledInfoEXT *ms2ss_info =
       vk_find_struct_const(pRenderingInfo,

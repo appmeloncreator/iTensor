@@ -10,13 +10,43 @@
 
 #include "kmod/pan_kmod.h"
 
+#include "util/u_atomic.h"
+
+/* The free BOs of every command pool's BO pools together. A command buffer
+ * that is reset gives its slabs back to its command pool, which keeps them for
+ * the next command buffer, so a command pool holds what its largest command
+ * buffer recorded; a client that makes command pools by the hundred (the Metal
+ * layer keeps one per command buffer it holds at once) held every one of them
+ * for good: 5229 BOs of 64 KiB (330 MiB, every one a handle of the kernel's
+ * table) after a few minutes of scrolling, and the count never went down.
+ * Past this many free BOs, a slab that comes back is released instead. */
+#define PANVK_BO_POOL_MAX_FREE 1024
+static int32_t panvk_bo_pool_free_count;
+
 void
 panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
 {
    list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
                             node) {
       list_del(&bo->node);
+      p_atomic_dec(&panvk_bo_pool_free_count);
       panvk_priv_bo_unref(bo);
+   }
+}
+
+/* Gives the BOs of a pool that is reset back to the BO pool, up to the limit
+ * above; the rest are released. */
+static void
+panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *bos)
+{
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+      list_del(&bo->node);
+      if (p_atomic_read(&panvk_bo_pool_free_count) >= PANVK_BO_POOL_MAX_FREE) {
+         panvk_priv_bo_unref(bo);
+      } else {
+         p_atomic_inc(&panvk_bo_pool_free_count);
+         list_addtail(&bo->node, &bo_pool->free_bos);
+      }
    }
 }
 
@@ -47,6 +77,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
       bo =
          list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
       list_del(&bo->node);
+      p_atomic_dec(&panvk_bo_pool_free_count);
    } else {
       if (pool->big_bo_pool) {
          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
@@ -56,6 +87,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
             if (picked_bo_sz >= bo_sz) {
                bo = pooled_bo;
                list_del(&bo->node);
+               p_atomic_dec(&panvk_bo_pool_free_count);
                break;
             }
          }
@@ -217,7 +249,7 @@ void
 panvk_pool_reset(struct panvk_pool *pool)
 {
    if (pool->bo_pool) {
-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
+      panvk_bo_pool_return(pool->bo_pool, &pool->bos);
       list_inithead(&pool->bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
@@ -227,7 +259,7 @@ panvk_pool_reset(struct panvk_pool *pool)
    }
 
    if (pool->big_bo_pool) {
-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
+      panvk_bo_pool_return(pool->big_bo_pool, &pool->big_bos);
       list_inithead(&pool->big_bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {

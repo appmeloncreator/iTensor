@@ -700,6 +700,13 @@ pan_kmod_bo_get_user_priv(const struct pan_kmod_bo *bo)
 }
 
 struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
+struct pan_kmod_bo *panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle, uint64_t size);   /* (iOS: host-pointer import) */
+
+#ifdef __APPLE__
+/* A BO over the caller's own pages (VK_EXT_external_memory_host); ptr and size are whole 4 KiB pages. */
+struct pan_kmod_bo *pan_kmod_bo_import_host(struct pan_kmod_dev *dev, void *ptr,
+                                            size_t size);
+#endif
 
 static inline int
 pan_kmod_bo_export(struct pan_kmod_bo *bo)

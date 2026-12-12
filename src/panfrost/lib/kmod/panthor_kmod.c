@@ -473,7 +473,7 @@ panthor_kmod_bo_free(struct pan_kmod_bo *bo)
    pan_kmod_dev_free(bo->dev, bo);
 }
 
-static struct pan_kmod_bo *
+struct pan_kmod_bo *
 panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle,
                               uint64_t size)
 {

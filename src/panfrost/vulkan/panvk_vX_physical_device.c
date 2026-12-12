@@ -168,6 +168,9 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+#ifdef __APPLE__
+      .EXT_external_memory_host = true,
+#endif
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -620,6 +623,15 @@ panvk_per_arch(get_physical_device_features)(
       .provokingVertexLast = true,
       .transformFeedbackPreservesProvokingVertex = false,
 
+      /* VK_EXT_rasterization_order_attachment_access: a fragment's read of a color
+       * attachment (input attachment, load_tile_pan) waits for the earlier fragments
+       * of its pixel, as the tile buffer is ordered per pixel; the Metal front end's
+       * programmable blending (framebuffer fetch) is built on it. Depth and stencil
+       * are not promised. */
+      .rasterizationOrderColorAttachmentAccess = true,
+      .rasterizationOrderDepthAttachmentAccess = false,
+      .rasterizationOrderStencilAttachmentAccess = false,
+
       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
        * make it work, which forces us to apply the same swizzle on the border
        * color, meaning we need to know the format when preparing the border
@@ -986,6 +998,8 @@ panvk_per_arch(get_physical_device_properties)(
       .viewportSubPixelBits = 0,
       /* Align on a page. */
       .minMemoryMapAlignment = os_page_size,
+      /* VK_EXT_external_memory_host: whole 4 KiB pages. */
+      .minImportedHostPointerAlignment = 4096,
       /* The largest buffer texture format is 16B */
       .minTexelBufferOffsetAlignment = 16,
       /* Always aligned on a uniform slot (vec4). */

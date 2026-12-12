@@ -12,7 +12,9 @@
 #include "pan_kmod.h"
 #include "pan_kmod_backend.h"
 
+#ifndef __APPLE__
 extern const struct pan_kmod_ops panfrost_kmod_ops;
+#endif
 extern const struct pan_kmod_ops panthor_kmod_ops;
 #ifdef HAVE_PANFROST_VDRM
 extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
@@ -25,7 +27,11 @@ static const struct backend {
 } backends[] = {
    {
       "panfrost",
+#ifndef __APPLE__
       &panfrost_kmod_ops,
+#else
+      NULL,
+#endif
    },
    {
       "panthor",
@@ -81,7 +87,7 @@ pan_kmod_dev_create(int fd, uint32_t flags,
       allocator = &default_allocator;
 
    for (int i = 0; i < ARRAY_SIZE(backends); i++) {
-      if (pan_kmod_backend_is_enabled(selected_backends, backends[i].name))
+      if (backends[i].ops && pan_kmod_backend_is_enabled(selected_backends, backends[i].name))
          dev = backends[i].ops->dev_create(fd, flags, allocator);
       else
          mesa_logi("skipping '%s'", backends[i].name);
@@ -173,6 +179,40 @@ pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
 
    return bo;
 }
+
+#ifdef __APPLE__
+struct pan_kmod_bo *
+pan_kmod_bo_import_host(struct pan_kmod_dev *dev, void *ptr, size_t size)
+{
+   struct pan_kmod_bo *bo = NULL;
+   struct pan_kmod_bo **slot;
+
+   simple_mtx_lock(&dev->handle_to_bo.lock);
+
+   uint32_t handle;
+   if (drm_darwin_bo_create_host(dev->fd, ptr, size, &handle))
+      goto err_unlock;
+
+   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
+   if (!slot || *slot)
+      goto err_close_handle;
+
+   bo = panthor_kmod_bo_import_handle(dev, handle, size);   /* (iOS: Panthor only) */
+   if (!bo)
+      goto err_close_handle;
+
+   *slot = bo;
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+   return bo;
+
+err_close_handle:
+   drmCloseBufferHandle(dev->fd, handle);
+
+err_unlock:
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+   return NULL;
+}
+#endif
 
 void
 pan_kmod_flush_bo_map_syncs_locked(struct pan_kmod_dev *dev)

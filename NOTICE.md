@@ -16,6 +16,9 @@
 
 ## Files inside the kernel overlay that keep their own licence
 
+- `kernel/overlay/bsd/hfs/`, `kernel/overlay/bsd/hfs_encodings/`: Apple's open-source HFS+ (the hfs project, as kept in
+  the Jesvi-iOS repository), Apple Public Source License 2.0 (`kernel/overlay/bsd/hfs/APPLE_LICENSE`), for the Pixel 9 Pro's
+  flash data volume.
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
 

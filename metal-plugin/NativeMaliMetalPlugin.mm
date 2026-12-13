@@ -2054,13 +2054,16 @@ id openDevice(unsigned port) {
                 setenv("NATIVE_METAL_SCHED_WAIT", wait, 1);
         }
         {
-            // mali-ycbcr-filter=device: a linear sample of a converted two-plane YCbCr texture (the wallpaper) is the device's own filter of the
+            // mali-ycbcr-filter=device (the default): a linear sample of a converted two-plane YCbCr texture (the wallpaper) is the device's own filter of the
             // converted image's texels, as every other texture's is, and not Metal's filter emulated exactly in the fragment function (about 570
             // instructions a sample: on the board at 750 MHz the wallpaper's full-screen pass took 22.5 ms with the emulation, 7.9 ms without).
-            // Unset (or =exact): the emulation (m2v-patches/0101, bind/plan/slots.rs).
+            // The default: Photos' grid draws its thumbnails (276x597 '420f' surfaces, format 500) with Tungsten's uber-shader, and the emulated
+            // filter there gave black tiles with a few specks while the same surfaces sampled right elsewhere. =exact: the emulation
+            // (m2v-patches/0101, bind/plan/slots.rs).
             char filter[16];
-            if (bootArgValue("mali-ycbcr-filter", filter, sizeof filter))
-                setenv("M2V_YCBCR_FILTER", filter, 0);
+            if (!bootArgValue("mali-ycbcr-filter", filter, sizeof filter))
+                strlcpy(filter, "device", sizeof filter);
+            setenv("M2V_YCBCR_FILTER", filter, 0);
         }
         {
             // mali-dump-proc=NAME: the dump (mali-dump=..., mali-dump-image=..., mali-dump-map=1) is that client's instead of the render server's:

@@ -250,6 +250,13 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
+    # Every framework's asset catalog (Assets.car) as well, whatever its size (2026-12-12): select-system.py's resource-size
+    # limit left out 27 of them (266 MB) and the UI that loads them gets nil images -- Messages ends at its first launch
+    # ("Trying to create an LPImage with nil data", ChatKit.framework's Assets.car missing).
+    for base in ('System/Library/Frameworks', 'System/Library/PrivateFrameworks'):
+        for d, _, files in os.walk(os.path.join(ROOT, base)):
+            if 'Assets.car' in files:
+                kept_files.add(os.path.relpath(os.path.join(d, 'Assets.car'), ROOT))
     if os.environ.get('METAL'):
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')

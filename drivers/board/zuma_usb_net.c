@@ -1416,17 +1416,63 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, cpufreq_req, CTLTYPE_INT | CTLFLAG_RW | CTLF
  */
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
-#define ZU_GOV_LEVELS 4
+#define ZU_GOV_LEVELS 5
+/*
+ * Row 4 is the touch boost's alone (below): the A720s' and the X4's top clocks, which ACPM takes (2026-12-12). With them a frame of
+ * CoreAnimation's glass took 9 ms of the render server's encoding instead of 22 (an app opening, 338 such frames drawn instead of 243),
+ * and a minute of them held took the X4 to 72 C; the governor's own rows stop at row 3 (zu_gov_cap).
+ */
 static const uint32_t zu_gov_ladder[3][ZU_GOV_LEVELS] = {
-	{ 820000, 1100000, 1450000, 1849000 },          /* CPUCL0, A520 */
-	{ 600000, 1065000, 1500000, 1800000 },          /* CPUCL1, A720 */
-	{ 700000, 1164000, 1600000, 2000000 },          /* CPUCL2, X4 */
+	{ 820000, 1100000, 1450000, 1849000, 1849000 },          /* CPUCL0, A520 */
+	{ 600000, 1065000, 1500000, 1800000, 2600000 },          /* CPUCL1, A720 */
+	{ 700000, 1164000, 1600000, 2000000, 3105000 },          /* CPUCL2, X4 */
 };
+/* The row a touch boost takes: row 4 while the hottest core cluster is under 62 C, the governor's cap from 68 C (zu_thermal_step). */
+static unsigned zu_gov_boost_row = 3;
 static int zu_gov_on;
 static bool zu_gov_started;
 static unsigned zu_gov_level[3] = { ZU_GOV_LEVELS, ZU_GOV_LEVELS, ZU_GOV_LEVELS }, zu_gov_cap[3] = { 3, 3, 3 };   /* (unknown at first: the first request always goes) */
 static unsigned zu_gov_busy[3], zu_gov_quiet[3];
 static uint64_t zu_gov_changes;
+
+/*
+ * Touch boost: a finger on the panel (zuma_touch.c, every report) puts CPUCL1, CPUCL2 and the memory clock at their tops at
+ * once and holds them there for touch_boost_ms after the last report (boot-arg, default 1000; 0 off). 300 ms gave paging swipes nothing (2026-12-12), but a
+ * swipe up to the home screen animates for about half a second after the finger lifts, and with the clocks held up its frames
+ * took 65 ms instead of 98 (2026-12-12, mali-timeline). Without it the first
+ * frames of a swipe were drawn at the clocks of an idle phone, the governor seeing the load only a tick later: the
+ * slowest frames came at a swipe's start (2026-12-12).
+ */
+/* (from kern/sched_prim.h, not reachable from bsd/) */
+extern wait_result_t assert_wait_timeout(event_t event, wait_interrupt_t interruptible, uint32_t interval, uint32_t scale_factor);
+extern wait_result_t thread_block(thread_continue_t continuation);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+static volatile uint64_t zu_boost_until;
+static int zu_boost_event;
+static uint32_t zu_boost_ms = 1000;
+static bool zu_boost_read;
+void hakios_zuma_touch_boost(void);
+
+void
+hakios_zuma_touch_boost(void)
+{
+	uint64_t now = mach_absolute_time(), hold;
+	bool waking;
+
+	if (!zu_boost_read) {
+		(void)PE_parse_boot_argn("touch_boost_ms", &zu_boost_ms, sizeof(zu_boost_ms));
+		zu_boost_read = true;
+	}
+	if (zu_boost_ms == 0 || !zu_gov_on) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t)zu_boost_ms * NSEC_PER_MSEC, &hold);
+	waking = now >= zu_boost_until;
+	zu_boost_until = now + hold;
+	if (waking) {
+		(void)thread_wakeup_prim((event_t)&zu_boost_event, FALSE, THREAD_AWAKENED);
+	}
+}
 
 static void
 zu_gov_set(unsigned cl, unsigned level)
@@ -1490,6 +1536,11 @@ zu_thermal_step(void)
 		printf("cpugov: %u C at the hottest core cluster: the clocks' cap is row %u of %u\n", hottest, cap, ZU_GOV_LEVELS - 1);
 	}
 	zu_gov_cap[1] = zu_gov_cap[2] = cap;
+	if (hottest >= 68 || cap < 3) {
+		zu_gov_boost_row = cap;
+	} else if (hottest < 62) {
+		zu_gov_boost_row = ZU_GOV_LEVELS - 1;
+	}
 }
 
 static void
@@ -1503,9 +1554,21 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		unsigned busiest[3] = { 0, 0, 0 };
 		uint64_t now;
 
-		delay_for_interval(100, NSEC_PER_MSEC);
+		const bool boosted_before = mach_absolute_time() < zu_boost_until;
+		bool boosted;
+
+		/* (every 100 ms, or at once when a touch begins a boost) */
+		assert_wait_timeout((event_t)&zu_boost_event, THREAD_UNINT, 100, NSEC_PER_MSEC);
+		(void)thread_block(THREAD_CONTINUE_NULL);
+		boosted = mach_absolute_time() < zu_boost_until;
+		if (!boosted_before && boosted) {
+			for (unsigned cl = 1; cl < 3; cl++) {
+				zu_gov_quiet[cl] = 0;
+				zu_gov_set(cl, zu_gov_boost_row);
+			}
+		}
 		if (tick++ % 10 == 0) {
-			zu_thermal_step();      /* (once a second) */
+			zu_thermal_step();      /* (once a second, or a little more often while touched) */
 		}
 		now = mach_absolute_time();
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
@@ -1524,8 +1587,9 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		then = now;
 		for (unsigned cl = 0; cl < 3; cl++) {
 			zu_gov_busy[cl] = busiest[cl];
-			if (!zu_gov_on) {
-				zu_gov_set(cl, zu_gov_cap[cl]);
+			if (!zu_gov_on || (boosted && cl >= 1)) {
+				zu_gov_quiet[cl] = 0;
+				zu_gov_set(cl, boosted && cl >= 1 ? zu_gov_boost_row : zu_gov_cap[cl]);
 				continue;
 			}
 			/*
@@ -1561,7 +1625,7 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		{
 			static uint32_t mif_idle = 1, mif_now;
 			static unsigned mif_quiet;
-			const bool busy = busiest[0] >= 30 || busiest[1] >= 30 || busiest[2] >= 30;
+			const bool busy = boosted || busiest[0] >= 30 || busiest[1] >= 30 || busiest[2] >= 30;
 			const bool quiet = busiest[0] < 15 && busiest[1] < 15 && busiest[2] < 15;
 			uint32_t want = 0;
 
@@ -1623,6 +1687,22 @@ zu_cpugov_sysctl SYSCTL_HANDLER_ARGS
 			int r = zu_dvfs_xfer(cmd);
 
 			printf("cpugov: domain 7 asked for %u kHz: %s (now %u kHz)\n", d7, r == 0 ? "answered" : "no answer", zu_dvfs_get(7));
+		}
+		{
+			/*
+			 * ACPM's domain 8, the GPU's own clock (its shader cores): the bootloader leaves it at 160 MHz, its lowest row, and
+			 * a frame of the home screen took 4.6-6.3 ms of GPU there, 3 ms at 900 MHz, the top row (2026-12-12). Boot-arg
+			 * d8_khz (0: left as the bootloader set it).
+			 */
+			uint32_t d8 = 900000;
+
+			(void) PE_parse_boot_argn("d8_khz", &d8, sizeof(d8));
+			if (d8 != 0) {
+				uint32_t cmd[4] = { 8, d8, 0, 0 };
+				int r = zu_dvfs_xfer(cmd);
+
+				printf("cpugov: domain 8 asked for %u kHz: %s (now %u kHz)\n", d8, r == 0 ? "answered" : "no answer", zu_dvfs_get(8));
+			}
 		}
 		{
 			uint32_t hz = 0;

@@ -521,7 +521,7 @@ enum : uint32_t { kMmuIntRaw = 0x2000, kMmuIntClear = 0x2004, kMmuIntMask = 0x20
 constexpr uint32_t kJobGlobalIf = 1u << 31;
 constexpr uint32_t asReg(unsigned as, uint32_t off) { return 0x2400 + (as << 6) + off; }
 enum : uint32_t { kAsTranstab = 0x0, kAsMemattr = 0x8, kAsLockaddr = 0x10, kAsCommand = 0x18, kAsFaultStatus = 0x1c, kAsFaultAddress = 0x20, kAsStatus = 0x28, kAsTranscfg = 0x30 };
-enum : uint32_t { kAsCmdUpdate = 1, kAsCmdLock = 2, kAsCmdFlushMem = 5 };
+enum : uint32_t { kAsCmdUpdate = 1, kAsCmdLock = 2, kAsCmdFlushPt = 4, kAsCmdFlushMem = 5 };
 
 bool asReady(unsigned as) { return waitUs(100000, [as] { return (gpu(asReg(as, kAsStatus)) & 1) == 0; }); }
 bool asCommand(unsigned as, uint32_t cmd) {
@@ -560,6 +560,25 @@ void faultReport() {
 bool asFlushAll(unsigned as) {
   gpuWrite64(asReg(as, kAsLockaddr), 63);
   return asCommand(as, kAsCmdLock) && asCommand(as, kAsCmdFlushMem) && asReady(as);
+}
+
+// The same for one client's map or unmap of [va, va + size): boot-arg mali-asflush=1 locks only the naturally aligned block of at least
+// 32 KB around the range (LOCKADDR: the block's start with log2 of its size, minus one, in the low bits) and flushes the MMU's page table
+// caches (FLUSH_PT, which unlocks too), as Linux's panthor does for its maps and unmaps; the GPU's L2 keeps its data (the firmware cleans it
+// at the jobs' ends). The default, 0, locks the whole space and cleans and invalidates the L2 (FLUSH_MEM) at every bind: CoreAnimation's
+// glass frames bind and unbind some 115 buffers each (iOS 27, 2026-12-12), about 95 us apiece, and the L2 started cold every time.
+uint64_t gAsFlushRanged, gAsFlushWhole;
+bool asFlushRange(unsigned as, uint64_t va, uint64_t size) {
+  static unsigned mode = 99;
+  if (mode == 99) { unsigned v = 0; PE_parse_boot_argn("mali-asflush", &v, sizeof v); mode = v; }
+  if (!mode || !size) { ++gAsFlushWhole; return asFlushAll(as); }
+  const uint64_t last = va + size - 1;
+  unsigned width = (va ^ last) ? 64 - static_cast<unsigned>(__builtin_clzll(va ^ last)) : 0;
+  if (width < 15) width = 15;
+  width -= 1;
+  gpuWrite64(asReg(as, kAsLockaddr), (va & ~((1ull << width) - 1)) | width);
+  ++gAsFlushRanged;
+  return asCommand(as, kAsCmdLock) && asCommand(as, kAsCmdFlushPt) && asReady(as);
 }
 
 bool startMcu() {
@@ -1357,6 +1376,7 @@ bool ctxActivate(Ctx &c) {
 
 // The CPU's page table edits are visible to the MMU of an address space that is running; a context without one is read afresh when it gets one.
 bool ctxFlush(Ctx &c) { return !c.as || asFlushAll(c.as); }
+bool ctxFlushRange(Ctx &c, uint64_t va, uint64_t size) { return !c.as || asFlushRange(c.as, va, size); }
 
 void heapsFree(Ctx *c);   // below, with the heaps
 
@@ -1393,11 +1413,17 @@ bool mapAdd(Ctx &c, uint64_t va, uint64_t size, uint64_t boOffset, Bo *bo) {
   return true;
 }
 
+inline uint64_t cntvct();
+// Where a bind's time goes (cntvct ticks): [0] the scan of the client's mappings, [1] the page table, [2] the MMU flush; maps, then unmaps.
+uint64_t gBindTicks[2][3], gBindCalls[2], gBindMapsSeen;
 IOReturn ctxMapBo(Ctx &c, Bo *bo, uint64_t boOffset, uint64_t va, uint64_t size, uint32_t flags) {
+  const uint64_t t0 = cntvct();
   if (!bo || !size || ((va | size | boOffset) & 0xfff) || boOffset > bo->size || size > bo->size - boOffset) return kIOReturnBadArgument;
   if (va >= c.userVaRange || size > c.userVaRange - va) return kIOReturnBadArgument;
   for (unsigned i = 0; i < c.mapCount; ++i)
     if (va < c.maps[i].va + c.maps[i].size && c.maps[i].va < va + size) return kIOReturnNoSpace;   // overlaps something mapped
+  const uint64_t t1 = cntvct();
+  gBindMapsSeen = c.mapCount;
   // mali-leaf=1 maps every client buffer write-back cached, =2 uncached (whatever the client asked for): the frames take the same time at
   // 198 and 594 MHz, so what the GPU's memory accesses cost is the next suspect.
   static unsigned leafForce = 99;
@@ -1424,11 +1450,16 @@ IOReturn ctxMapBo(Ctx &c, Bo *bo, uint64_t boOffset, uint64_t va, uint64_t size,
     }
   }
   if (!mapAdd(c, va, size, boOffset, bo)) { vmUnmap(c.pt, va, size); return kIOReturnNoMemory; }
-  return ctxFlush(c) ? kIOReturnSuccess : kIOReturnTimeout;
+  const uint64_t t2 = cntvct();
+  const bool flushed = ctxFlushRange(c, va, size);
+  const uint64_t t3 = cntvct();
+  gBindTicks[0][0] += t1 - t0; gBindTicks[0][1] += t2 - t1; gBindTicks[0][2] += t3 - t2; ++gBindCalls[0];
+  return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 // Remove [va, va + size) from the records, splitting the ones that stick out on either side, and clear the page table entries.
 IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
+  const uint64_t t0 = cntvct();
   if (!size || ((va | size) & 0xfff) || va >= c.userVaRange || size > c.userVaRange - va) return kIOReturnBadArgument;
   const uint64_t end = va + size;
   bool touched = false;
@@ -1450,8 +1481,13 @@ IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
     }
   }
   if (!touched) return kIOReturnNotFound;
+  const uint64_t t1 = cntvct();
   vmUnmap(c.pt, va, size);
-  return ctxFlush(c) ? kIOReturnSuccess : kIOReturnTimeout;
+  const uint64_t t2 = cntvct();
+  const bool flushed = ctxFlushRange(c, va, size);
+  const uint64_t t3 = cntvct();
+  gBindTicks[1][0] += t1 - t0; gBindTicks[1][1] += t2 - t1; gBindTicks[1][2] += t3 - t2; ++gBindCalls[1];
+  return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 // ---- tiler heaps (Panthor's panthor_heap.c): the firmware's tiler takes chunks from a chain whose head the heap context names, and each chunk
@@ -2596,6 +2632,17 @@ void callStatRecord(uint32_t selector, uint64_t began, uint64_t locked, uint64_t
                static_cast<unsigned long long>(gBindPages[0]), static_cast<unsigned long long>(gBindPages[1]), static_cast<unsigned long long>(gBindBlocks),
                static_cast<unsigned long long>(gBindBlocks * 2), static_cast<unsigned long long>(gBoContig[0]), static_cast<unsigned long long>(gBoContig[1]), gBoPool.inUse, gBoPool.granules, gBoPool.peak,
                static_cast<unsigned long long>(gPoolHits), static_cast<unsigned long long>(gPoolMisses));
+      }
+      static uint64_t lastFlush[2];
+      if (gAsFlushRanged != lastFlush[0] || gAsFlushWhole != lastFlush[1]) {
+        lastFlush[0] = gAsFlushRanged; lastFlush[1] = gAsFlushWhole;
+        printf("mali: binds' MMU flushes so far: %llu of the range (FLUSH_PT), %llu of the whole space (FLUSH_MEM)\n",
+               static_cast<unsigned long long>(gAsFlushRanged), static_cast<unsigned long long>(gAsFlushWhole));
+        for (unsigned k = 0; k < 2; ++k)
+          if (gBindCalls[k])
+            printf("mali: %s: %llu, us each: scan %llu, page table %llu, flush %llu (mappings now %llu)\n", k ? "unmaps" : "maps", static_cast<unsigned long long>(gBindCalls[k]),
+                   static_cast<unsigned long long>(gBindTicks[k][0] * 1000000 / gCallStatFreq / gBindCalls[k]), static_cast<unsigned long long>(gBindTicks[k][1] * 1000000 / gCallStatFreq / gBindCalls[k]),
+                   static_cast<unsigned long long>(gBindTicks[k][2] * 1000000 / gCallStatFreq / gBindCalls[k]), static_cast<unsigned long long>(gBindMapsSeen));
       }
     }
   }

@@ -234,6 +234,7 @@ zt_acpm_xfer(unsigned channel, uint32_t cmd[4])
 }
 
 int akita_acpm_xfer(unsigned channel, uint32_t cmd[4]);
+void hakios_zuma_touch_boost(void);
 
 /* the GPU's bring-up (zuma_mali.c) asks ACPM through this client too */
 int
@@ -781,6 +782,7 @@ zt_thread(__unused void *parameter, __unused wait_result_t result)
 				continue;
 			}
 			zt_deliver();
+			hakios_zuma_touch_boost();      /* (zuma_usb_net.c: the clocks up while a finger is on the panel) */
 			if (reports++ == 0) {
 				printf("touch: the first touch report, %d bytes\n", n);
 			}

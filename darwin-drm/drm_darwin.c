@@ -18,7 +18,9 @@
  *
  * Not supported (the Vulkan driver does not need them for what runs here): PRIME / dma-buf, sync files, sharing a syncobj with another process.
  */
+#include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -110,6 +112,8 @@ size_t drm_darwin_timing(char *out, size_t cap)
    return used;
 }
 
+size_t drm_darwin_bo_stats(char *out, size_t cap);
+
 static kern_return_t kcall(unsigned selector, const void *in, size_t in_size, void *out, size_t out_size)
 {
    size_t out_len = out_size;
@@ -137,6 +141,8 @@ static void *kmap(uint32_t type, size_t *size)
 }
 
 /* One connection per process, made when the first DRM fd is opened. */
+static void bo_cache_configure(void);
+
 static int connect_once(void)
 {
    int ok = 0;
@@ -147,6 +153,7 @@ static int connect_once(void)
    }
    const char *trace = getenv("DRM_DARWIN_TRACE");
    g_trace = trace && trace[0] == '1';
+   bo_cache_configure();
    io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching(MALI_SERVICE));
    if (!svc) {
       SHIM_LOG("no %s service\n", MALI_SERVICE);
@@ -863,10 +870,76 @@ int drm_darwin_munmap(void *addr, size_t length)
  * process, each at most BO_CACHE_IDLE_NS. PanVK unbinds a buffer's GPU addresses before it closes it, so a kept buffer is bound nowhere.
  */
 /* (BO_INFO_MAX and the tables: declared with the mappings above) */
-#define BO_CACHE_MAX 64u
-#define BO_CACHE_BUDGET (64ull << 20)
-#define BO_CACHE_ONE_MAX (16ull << 20)
+#define BO_CACHE_MAX 512u   /* (the table's room; g_cache_entries the limit in use) */
 #define BO_CACHE_IDLE_NS (30ll * 1000000000ll)
+/* The limits, 64 MB, 16 MB a buffer, 64 buffers unless DRM_DARWIN_BO_CACHE="MB,ONE_MB,N" says otherwise (the plug-in sets it from the
+ * boot-arg mali-bocache): a glass frame of CoreAnimation's (iOS 27, 1344x2992) goes through some twenty offscreen targets of up to 16 MB
+ * each, more than 64 MB, and every one that did not fit went to the kernel again (2026-12-12). */
+static uint64_t g_cache_budget = 64ull << 20, g_cache_one_max = 16ull << 20;
+static unsigned g_cache_entries = 64;
+#define BO_CACHE_BUDGET g_cache_budget
+#define BO_CACHE_ONE_MAX g_cache_one_max
+/* What the cache did (drm_darwin_bo_stats): misses by size (up to 64 KB, 1, 4, 16 MB, more), buffers it would not keep (too big, not
+ * mappable, mapped), the ones evicted for room, and the GPU address binds and unbinds with their bytes. */
+static uint64_t g_miss_by_size[5], g_put_refused[3], g_evicted, g_bind_n[2], g_bind_bytes[2];
+
+/* Who asks for small buffers (64 KB or less): after the first 2000, every 211th request's call stack, by symbol, kept for the plug-in to log
+ * (drm_darwin_bo_where); at most 16. (CoreAnimation's glass frames went through some 200 small buffers each, 2026-12-12.) */
+static char g_where[16][320];
+static unsigned g_where_n, g_where_read;
+static uint64_t g_small_creates;
+
+static void bo_where_sample(uint64_t size, uint32_t flags)
+{
+   const uint64_t k = __atomic_add_fetch(&g_small_creates, 1, __ATOMIC_RELAXED);
+   if (size > (64u << 10) || k < 2000 || k % 211 || g_where_n >= 16)
+      return;
+   void *pcs[24];
+   const int n = backtrace(pcs, 24);
+   char line[320];
+   int used = snprintf(line, sizeof line, "Bw %llu %#x:", (unsigned long long)size, flags);
+   for (int i = 2; i < n && used > 0 && used < (int)sizeof line - 48; i++) {
+      Dl_info d;
+      if (dladdr(pcs[i], &d) && d.dli_fbase) {
+         const char *slash = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL;
+         const char tag = slash ? slash[1] : '?';   /* l: libvulkan_panfrost, H: the plug-in (metal2vulkan in it), Q: QuartzCore */
+         used += snprintf(line + used, sizeof line - (size_t)used, " %c%lx", tag, (unsigned long)((uintptr_t)pcs[i] - (uintptr_t)d.dli_fbase));
+      } else {
+         used += snprintf(line + used, sizeof line - (size_t)used, " ?%p", pcs[i]);
+      }
+   }
+   pthread_mutex_lock(&g_lock);
+   if (g_where_n < 16)
+      strlcpy(g_where[g_where_n++], line, sizeof g_where[0]);
+   pthread_mutex_unlock(&g_lock);
+}
+
+size_t drm_darwin_bo_where(char *out, size_t cap);
+size_t drm_darwin_bo_where(char *out, size_t cap)
+{
+   size_t n = 0;
+   pthread_mutex_lock(&g_lock);
+   if (g_where_read < g_where_n) {
+      strlcpy(out, g_where[g_where_read++], cap);
+      n = strlen(out);
+   }
+   pthread_mutex_unlock(&g_lock);
+   return n;
+}
+
+static void bo_cache_configure(void)
+{
+   const char *cache = getenv("DRM_DARWIN_BO_CACHE");
+   unsigned mb = 0, one = 0, entries = 0;
+   if (cache && sscanf(cache, "%u,%u,%u", &mb, &one, &entries) >= 1) {
+      if (mb)
+         g_cache_budget = (uint64_t)mb << 20;
+      if (one)
+         g_cache_one_max = (uint64_t)one << 20;
+      if (entries)
+         g_cache_entries = entries < BO_CACHE_MAX ? entries : BO_CACHE_MAX;
+   }
+}
 
 
 static struct { uint32_t handle, flags; uint64_t size; int64_t freed; } g_bo_cache[BO_CACHE_MAX];
@@ -905,7 +978,8 @@ static unsigned bo_cache_evict_locked(uint64_t room, uint32_t *out)
          i++;
       }
    }
-   while (g_bo_cached && (g_bo_cached_bytes + room > BO_CACHE_BUDGET || g_bo_cached == BO_CACHE_MAX)) {
+   while (g_bo_cached && (g_bo_cached_bytes + room > BO_CACHE_BUDGET || g_bo_cached >= g_cache_entries)) {
+      g_evicted++;
       unsigned oldest = 0;
       for (unsigned i = 1; i < g_bo_cached; i++)
          if (g_bo_cache[i].freed < g_bo_cache[oldest].freed)
@@ -937,6 +1011,7 @@ static uint32_t bo_cache_take(uint64_t size, uint32_t flags, uint64_t *got)
       g_bo_hits++;
    } else {
       g_bo_misses++;
+      g_miss_by_size[size <= (64u << 10) ? 0 : size <= (1u << 20) ? 1 : size <= (4u << 20) ? 2 : size <= (16u << 20) ? 3 : 4]++;
    }
    pthread_mutex_unlock(&g_lock);
    for (unsigned i = 0; i < n; i++)
@@ -992,6 +1067,8 @@ static int bo_cache_put(uint32_t handle)
       g_bo_cached_bytes += size;
       kept = 1;
    } else {
+      if (size)
+         g_put_refused[size > BO_CACHE_ONE_MAX ? 0 : (g_bo_flags[handle] & DRM_PANTHOR_BO_NO_MMAP) ? 1 : 2]++;
       g_bo_size[handle] = 0;
    }
    pthread_mutex_unlock(&g_lock);
@@ -1125,11 +1202,15 @@ static int ioctl_vm_bind(struct drm_panthor_vm_bind *b)
       const uint32_t type = op.flags & DRM_PANTHOR_VM_BIND_OP_TYPE_MASK;
       if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_MAP) {
          struct mali_vm_bind_in in = {b->vm_id, MALI_BIND_MAP, op.bo_handle, op.flags & 7u, op.bo_offset, op.va, op.size};
+         __atomic_fetch_add(&g_bind_n[0], 1, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&g_bind_bytes[0], op.size, __ATOMIC_RELAXED);
          kern_return_t kr = kcall(MALI_VM_BIND, &in, sizeof in, NULL, 0);
          if (kr != KERN_SUCCESS)
             return -kr_errno(kr);
       } else if (type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
          struct mali_vm_bind_in in = {b->vm_id, MALI_BIND_UNMAP, 0, 0, 0, op.va, op.size};
+         __atomic_fetch_add(&g_bind_n[1], 1, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&g_bind_bytes[1], op.size, __ATOMIC_RELAXED);
          kern_return_t kr = kcall(MALI_VM_BIND, &in, sizeof in, NULL, 0);
          if (kr != KERN_SUCCESS)
             return -kr_errno(kr);
@@ -1301,6 +1382,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
    }
    case DRM_IOCTL_PANTHOR_BO_CREATE: {
       struct drm_panthor_bo_create *a = arg;
+      bo_where_sample(a->size, a->flags);
       {
          uint64_t got = 0;
          const uint32_t kept = bo_cache_take((a->size + 0xfff) & ~0xfffull, a->flags, &got);
@@ -1571,4 +1653,21 @@ int sysinfo(struct sysinfo *info)
    info->freeram = (unsigned long)(mem / 2); /* PanVK only looks at totalram */
    info->mem_unit = 1;
    return 0;
+}
+
+/* The buffer cache's counts since start (the plug-in logs them with its status): limits, hits/misses, misses by size, refusals, evictions,
+ * kept now, and the GPU address binds/unbinds (count, MB). */
+size_t drm_darwin_bo_stats(char *out, size_t cap)
+{
+   pthread_mutex_lock(&g_lock);
+   int n = snprintf(out, cap, "Bo lim %lluM/%lluM/%u hit %llu miss %llu (64K %llu 1M %llu 4M %llu 16M %llu big %llu) refused big %llu nomap %llu mapped %llu evicted %llu kept %u/%lluM bind %llu/%lluM unbind %llu/%lluM",
+                    (unsigned long long)(g_cache_budget >> 20), (unsigned long long)(g_cache_one_max >> 20), g_cache_entries,
+                    (unsigned long long)g_bo_hits, (unsigned long long)g_bo_misses, (unsigned long long)g_miss_by_size[0],
+                    (unsigned long long)g_miss_by_size[1], (unsigned long long)g_miss_by_size[2], (unsigned long long)g_miss_by_size[3],
+                    (unsigned long long)g_miss_by_size[4], (unsigned long long)g_put_refused[0], (unsigned long long)g_put_refused[1],
+                    (unsigned long long)g_put_refused[2], (unsigned long long)g_evicted, g_bo_cached, (unsigned long long)(g_bo_cached_bytes >> 20),
+                    (unsigned long long)g_bind_n[0], (unsigned long long)(g_bind_bytes[0] >> 20), (unsigned long long)g_bind_n[1],
+                    (unsigned long long)(g_bind_bytes[1] >> 20));
+   pthread_mutex_unlock(&g_lock);
+   return n > 0 ? (size_t)n : 0;
 }

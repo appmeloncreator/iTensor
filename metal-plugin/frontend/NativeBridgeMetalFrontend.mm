@@ -745,7 +745,10 @@ static NSString *compileArguments(MTLCompileOptions *options) {
  [options.preprocessorMacros enumerateKeysAndObjectsUsingBlock:^(NSString *name,NSObject *value,BOOL *) {
   [arguments addObject:compileArgument([NSString stringWithFormat:@"-D%@=%@",name,value])];
  }];
- [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"]])];
+ // (one per user, 2026-12-12: the first process to compile made /var/tmp/m2v-msl as root, mode 750, and every other user's
+ // compile -- iconservicesagent's, as _iconservices, RenderBox's custom_blend/custom_fn stand-ins -- failed to write its modules)
+ [arguments addObject:compileArgument([@"-fmodules-cache-path=" stringByAppendingString:[NSTemporaryDirectory() stringByAppendingPathComponent:
+     [NSString stringWithFormat:@"m2v-msl-%u",(unsigned)getuid()]]])];
  return [arguments componentsJoinedByString:@" "];
 }
 static NSError *nbError(NSString *why) {
@@ -4472,24 +4475,39 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
   // primitive_image_fragment so with no fragment linked functions, no archive and no preloaded library, and every icon layer drawn with it
   // went missing (the Games icon a red square without its glyph, 2026-12-10). Once more with a custom_blend that returns the colour it is
   // given: the layer is drawn with the pipeline's own blending rather than not at all.
-  if(!d.fragmentLinkedFunctions.functions.count && strstr(nmb_last_error()?:"","symbol: \"custom_blend\"")) {
-   static id<MTLFunction> stub;static dispatch_once_t once;
+  // 2026-12-12: RenderBox's custom_fn as well (custom_effect_fragment, primitive_custom_fragment_depth: the Photos, Maps and Safari
+  // icons blank): declared exactly as custom_blend is (half4 (float2, half4, constant *, device * x4), RenderBox default.metallib),
+  // a colour effect; its stand-in returns the colour it is given, so the layer is drawn without the effect rather than not at all.
+  // One stand-in per missing symbol, added to whatever the descriptor already links; the retry adds the other if it is missing too.
+  NSString *missing=nil;
+  {
+   const char *failure=nmb_last_error()?:"";
+   if(strstr(failure,"symbol: \"custom_blend\""))missing=@"custom_blend";
+   else if(strstr(failure,"symbol: \"custom_fn\""))missing=@"custom_fn";
+   for(id<MTLFunction> f in d.fragmentLinkedFunctions.functions)if(missing && [f.name isEqualToString:missing])missing=nil;
+  }
+  if(missing) {
+   static id<MTLLibrary> stubs;static dispatch_once_t once;
    dispatch_once(&once,^{
     NSError *failure=nil;
-    id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithSource:
+    stubs=[(id<MTLDevice>)self newLibraryWithSource:
       @"#include <metal_stdlib>\nusing namespace metal;\n"
        "[[visible]] half4 custom_blend(float2 position,half4 color,constant float *params,device void *layer,"
+       "texture2d<half> t0,texture2d<half> t1,texture2d<half> t2){return color;}\n"
+       "[[visible]] half4 custom_fn(float2 position,half4 color,constant float *params,device void *layer,"
        "texture2d<half> t0,texture2d<half> t1,texture2d<half> t2){return color;}\n" options:[MTLCompileOptions new] error:&failure];
-    stub=library?[library newFunctionWithName:@"custom_blend"]:nil;
-    NBLOG(@"native-metal: custom_blend stand-in for RenderBox: %@",stub?@"made":(failure.localizedDescription?:lastError()));
+    NBLOG(@"native-metal: custom_blend/custom_fn stand-ins for RenderBox: %@",stubs?@"made":(failure.localizedDescription?:lastError()));
    });
+   id<MTLFunction> stub=stubs?[stubs newFunctionWithName:missing]:nil;
    if(stub) {
     MTLRenderPipelineDescriptor *again=[d copy];
-    MTLLinkedFunctions *linked=[MTLLinkedFunctions linkedFunctions];linked.functions=@[stub];
+    MTLLinkedFunctions *linked=[MTLLinkedFunctions linkedFunctions];
+    linked.functions=[(d.fragmentLinkedFunctions.functions?:@[]) arrayByAddingObject:stub];
+    linked.privateFunctions=d.fragmentLinkedFunctions.privateFunctions;
     again.fragmentLinkedFunctions=linked;
     id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:again options:options reflection:reflection error:error];
     static std::atomic<int> toldStub{0};
-    if(toldStub.fetch_add(1)<8)NBLOG(@"native-metal: %@ with the custom_blend stand-in: %@",d.fragmentFunction.name,state?@"made":lastError());
+    if(toldStub.fetch_add(1)<8)NBLOG(@"native-metal: %@ with the %@ stand-in: %@",d.fragmentFunction.name,missing,state?@"made":lastError());
     if(state)return state;
    }
   }

@@ -1,0 +1,116 @@
+PanVK: keep the slabs that come back past the free-slab limit in one shared list, so command pools reuse them instead of making new ones
+
+The limit of 0012 counts the free slabs of all command pools together, but each pool only takes from its own free list. Once 1024 were free,
+every slab that came back was released while the pools that recorded next found none of their own and made new ones. On the Pixel 9 Pro
+(caiman), CoreAnimation's glass made some 115 kernel calls a frame this way (BO create, GPU address bind, unbind, destroy, 70-100 us each):
+12300 64 KiB BOs created and 32000 binds in eight application openings, and 91 ms from commit to done for the heaviest frames.
+
+A slab that comes back past the limit now goes to a shared list of at most 1024 (64 MiB) with its pool's create flags; a pool with none free
+takes one of the same size, flags and device from it before it asks the kernel. Same eight openings: 2200 BOs created, 3600 binds, ~40 ms.
+
+--- a/src/panfrost/vulkan/panvk_mempool.c	2026-12-13 07:11:18.215961622 -0500
++++ b/src/panfrost/vulkan/panvk_mempool.c	2026-12-13 07:11:18.216755856 -0500
+@@ -11,6 +11,7 @@
+ #include "kmod/pan_kmod.h"
+ 
+ #include "util/u_atomic.h"
++#include "util/simple_mtx.h"
+ 
+ /* The free BOs of every command pool's BO pools together. A command buffer
+  * that is reset gives its slabs back to its command pool, which keeps them for
+@@ -23,6 +24,51 @@
+ #define PANVK_BO_POOL_MAX_FREE 1024
+ static int32_t panvk_bo_pool_free_count;
+ 
++/* (HakiOS caiman, 2026-12-12) ... but the free BOs sit with the command pools that freed them, and past the limit above every slab that came
++ * back was released while the command pools that recorded next found none of their own and made new ones: some 115 kernel calls a frame of
++ * CoreAnimation's glass (create, GPU address bind, unbind, destroy, ~70-100 us each), 30000 BOs of 64 KiB in eight app openings. Past the
++ * limit, a returned BO goes to this shared list instead (at most PANVK_BO_SPILL_MAX, 64 MiB of slabs), and a pool with none free takes one
++ * of the same size, flags and device from it before it asks the kernel. */
++#define PANVK_BO_SPILL_MAX 1024
++static simple_mtx_t panvk_bo_spill_lock = SIMPLE_MTX_INITIALIZER;
++static struct {
++   struct panvk_priv_bo *bo;
++   unsigned flags;
++} panvk_bo_spill[PANVK_BO_SPILL_MAX];
++static unsigned panvk_bo_spill_count;
++
++static bool
++panvk_bo_spill_put(struct panvk_priv_bo *bo, unsigned flags)
++{
++   bool kept = false;
++   simple_mtx_lock(&panvk_bo_spill_lock);
++   if (panvk_bo_spill_count < PANVK_BO_SPILL_MAX) {
++      panvk_bo_spill[panvk_bo_spill_count].bo = bo;
++      panvk_bo_spill[panvk_bo_spill_count].flags = flags;
++      panvk_bo_spill_count++;
++      kept = true;
++   }
++   simple_mtx_unlock(&panvk_bo_spill_lock);
++   return kept;
++}
++
++static struct panvk_priv_bo *
++panvk_bo_spill_take(struct panvk_device *dev, size_t size, unsigned flags)
++{
++   struct panvk_priv_bo *bo = NULL;
++   simple_mtx_lock(&panvk_bo_spill_lock);
++   for (unsigned i = panvk_bo_spill_count; i-- > 0;) {
++      if (panvk_bo_spill[i].bo->dev == dev && panvk_bo_spill[i].flags == flags &&
++          pan_kmod_bo_size(panvk_bo_spill[i].bo->bo) == size) {
++         bo = panvk_bo_spill[i].bo;
++         panvk_bo_spill[i] = panvk_bo_spill[--panvk_bo_spill_count];
++         break;
++      }
++   }
++   simple_mtx_unlock(&panvk_bo_spill_lock);
++   return bo;
++}
++
+ void
+ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+ {
+@@ -37,12 +83,13 @@
+ /* Gives the BOs of a pool that is reset back to the BO pool, up to the limit
+  * above; the rest are released. */
+ static void
+-panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *bos)
++panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *bos, unsigned flags)
+ {
+    list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+       list_del(&bo->node);
+       if (p_atomic_read(&panvk_bo_pool_free_count) >= PANVK_BO_POOL_MAX_FREE) {
+-         panvk_priv_bo_unref(bo);
++         if (!panvk_bo_spill_put(bo, flags))
++            panvk_priv_bo_unref(bo);
+       } else {
+          p_atomic_inc(&panvk_bo_pool_free_count);
+          list_addtail(&bo->node, &bo_pool->free_bos);
+@@ -93,6 +140,9 @@
+          }
+       }
+ 
++      if (bo == NULL)
++         bo = panvk_bo_spill_take(pool->dev, bo_sz, pool->props.create_flags);
++
+       if (bo == NULL) {
+          /* We don't know what the BO will be used for, so let's flag it
+           * RW and attach it to both the fragment and vertex/tiler jobs.
+@@ -249,7 +299,7 @@
+ panvk_pool_reset(struct panvk_pool *pool)
+ {
+    if (pool->bo_pool) {
+-      panvk_bo_pool_return(pool->bo_pool, &pool->bos);
++      panvk_bo_pool_return(pool->bo_pool, &pool->bos, pool->props.create_flags);
+       list_inithead(&pool->bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
+@@ -259,7 +309,7 @@
+    }
+ 
+    if (pool->big_bo_pool) {
+-      panvk_bo_pool_return(pool->big_bo_pool, &pool->big_bos);
++      panvk_bo_pool_return(pool->big_bo_pool, &pool->big_bos, pool->props.create_flags);
+       list_inithead(&pool->big_bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {

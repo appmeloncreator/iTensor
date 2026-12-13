@@ -513,6 +513,20 @@ void *statusThread(void *) {
             char text[240];
             if (timing && timing(text, sizeof text))
                 mlog("status: C calls:%.200s", text);
+            TimingFn bo = gIcdHandle ? reinterpret_cast<TimingFn>(dlsym(gIcdHandle, "drm_darwin_bo_stats")) : nullptr;
+            char bs[400];
+            if (bo && bo(bs, sizeof bs)) {
+                mlog("status: %.200s", bs);
+                if (strlen(bs) > 200)
+                    mlog("status: Bo+ %.190s", bs + 200);
+            }
+            TimingFn where = gIcdHandle ? reinterpret_cast<TimingFn>(dlsym(gIcdHandle, "drm_darwin_bo_where")) : nullptr;
+            char wl[340];
+            while (where && where(wl, sizeof wl)) {
+                mlog("status: %.180s", wl);
+                if (strlen(wl) > 180)
+                    mlog("status: Bw+ %.160s", wl + 180);
+            }
         }
     }
     return nullptr;
@@ -770,6 +784,9 @@ void startDumpFromBootArgs() {
     // thread's) so that its wake can preempt those where every fast core is busy with them (NATIVE_METAL_ENCODE_PRIORITY).
     if (bootArgValue("mali-epri", value, sizeof value))
         setenv("NATIVE_METAL_ENCODE_PRIORITY", value, 1);
+    // mali-bocache=MB,ONE_MB,N: the limits of the DRM shim's cache of freed buffers (DRM_DARWIN_BO_CACHE; 64,16,64 otherwise).
+    if (bootArgValue("mali-bocache", value, sizeof value))
+        setenv("DRM_DARWIN_BO_CACHE", value, 1);
     // mali-bifrost-debug=shaderdb or statsfull: BIFROST_MESA_DEBUG for the render server's shader compiler. Every shader the driver compiles prints
     // its statistics to standard error (the console below): shaderdb one line (instructions, cycles of the arithmetic, load/store, varying and
     // texture pipes, work registers, threads, spills), statsfull a block with the pipe each shader is bound by.

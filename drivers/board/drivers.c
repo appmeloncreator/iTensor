@@ -34,6 +34,8 @@ extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_zuma_touch_init(void);       /* bsd/dev/board/zuma_touch.c (in buttons.c) */
+extern void hakios_zuma_bt_init(void);          /* bsd/dev/board/zuma_bt.c (in buttons.c) */
+extern void hakios_zuma_pcie_init(void);        /* bsd/dev/board/zuma_pcie.c (in buttons.c) */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -44,6 +46,8 @@ touch_controller_init(void)
 	/* the Tensor G4 phones (caiman): the S3908 on zumapro's SPI, by boot-arg until the board file can say it */
 	if (PE_parse_boot_argn("touch_zuma", &zuma, sizeof(zuma)) && zuma != 0) {
 		hakios_zuma_touch_init();
+		hakios_zuma_bt_init();  /* boot-arg zbt=N: its Bluetooth (zuma_bt.c, in buttons.c) */
+		hakios_zuma_pcie_init();        /* boot-arg zpcie=N: its Wi-Fi's PCIe link (zuma_pcie.c, in buttons.c) */
 		return;
 	}
 	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {

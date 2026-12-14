@@ -1,4 +1,4 @@
-/*
+﻿/*
  * en0 over the USB cable on the Tensor G4 phones (caiman, Pixel 9 Pro): boot-arg usbnet=1.
  *
  * The phone's USB controller is a Synopsys DWC3 (usb@11210000/dwc3). ABL used it for fastboot just before it
@@ -139,6 +139,8 @@ static struct {
 	uint8_t     data_alt;
 	int         notify_next;    /* -1: none; else which notification goes when the interrupt endpoint is free */
 	bool        int_busy;
+	uint8_t     xfer[6];        /* per endpoint: 0x80 | the transfer resource of the transfer started, 0 none */
+	uint32_t    resets;
 	lck_mtx_t * lock;
 	uint8_t     txq[ZU_TXQ][HAKIOS_NET_FRAME_MAX];
 	uint16_t    txq_len[ZU_TXQ];
@@ -201,7 +203,54 @@ zu_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
 	if (len) {
 		zu_sync(buf, len);
 	}
-	zu_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+	if (zu_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0) {
+		zu.xfer[ep] = (uint8_t)(0x80 | ((zu_rd(DEPCMD(ep)) >> 16) & 0x7f));
+	}
+}
+
+/* The transfer started on `ep`, ended (DEPCMD END TRANSFER, ForceRM): after a bus reset or an unplugging. */
+static void
+zu_end_transfer(unsigned ep)
+{
+	if (zu.xfer[ep] & 0x80) {
+		(void)zu_epcmd(ep, 8u | ((uint32_t)(zu.xfer[ep] & 0x7f) << 16) | (1u << 11), 0, 0, 0);
+		delay(100);
+		zu.xfer[ep] = 0;
+	}
+}
+
+static void zu_set_link(bool up);
+static void zu_ep0_start(unsigned ep, uint32_t buf, uint32_t len, uint32_t ctl);
+
+/*
+ * The host is gone or starts over (a bus reset: every time the cable is put back in, or the PC resets the port): the
+ * data endpoints' transfers ended and the endpoints disabled, the configuration forgotten, ep0 back to waiting for a
+ * SETUP -- so the next enumeration configures everything afresh and the network comes back by itself. Before
+ * 12-13 the configuration was kept and the next SET_CONFIGURATION did nothing: unplugged once, no SSH until a reboot.
+ */
+static void
+zu_forget_host(const char *why)
+{
+	static const unsigned eps[] = { EP_RX, EP_TX, EP_INT };
+
+	zu_set_link(false);
+	for (unsigned i = 0; i < 3; i++) {
+		zu_end_transfer(eps[i]);
+	}
+	zu_wr(DALEPENA, zu_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
+	zu.configured = false;
+	zu.data_alt = 0;
+	zu.tx_busy = false;
+	zu.int_busy = false;
+	zu.notify_next = -1;
+	if (zu.state != EP0_SETUP) {
+		zu_end_transfer(0);
+		zu_end_transfer(1);
+		zu.state = EP0_SETUP;
+		zu_ep0_start(0, ZU_SETUP, 8, TRBCTL_SETUP);
+	}
+	zu.resets++;
+	printf("usbnet: %s: the host forgotten (%u times); the next enumeration starts afresh\n", why, zu.resets);
 }
 
 static void
@@ -325,7 +374,12 @@ zu_rx_arm(void)
 	zu_start_trb(EP_RX, ZU_TRB_RX, ZU_RX, ZU_RX_SIZE, TRBCTL_NORMAL);
 }
 
-/* An NTB from the host: each datagram of each of its NDPs to en0. */
+static bool zu_dhcp(const uint8_t *f, uint32_t len);
+
+/* usbnet_unit=1: en1 (then en0 is the Wi-Fi's: board/zuma_pcie.c zpcie_unit=0), as Jesvi-iOS has its USB network */
+static uint32_t zu_unit;
+
+/* An NTB from the host: each datagram of each of its NDPs to en<zu_unit>. */
 static void
 zu_rx_done(void)
 {
@@ -367,7 +421,9 @@ zu_rx_done(void)
 				continue;
 			}
 			zu.rx_frames++;
-			hakios_net_input(b + at, n);
+			if (!zu_dhcp(b + at, n)) {
+				hakios_net_input_unit(zu_unit, b + at, n);
+			}
 		}
 		ndp = zu_get16(b + ndp + 6);
 	}
@@ -442,7 +498,7 @@ zu_transmit(mbuf_t packet, size_t length)
 	return sent;
 }
 
-static const struct hakios_net_link zu_link = {
+static struct hakios_net_link zu_link = {
 	.name = "usb-ncm",
 	.unit = 0,
 	.address = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 },
@@ -451,6 +507,114 @@ static const struct hakios_net_link zu_link = {
 	.transmit = zu_transmit,
 	.poll = NULL,
 };
+
+/*
+ * A second address off the link-local range, as Jesvi-iOS's USB network has it (redwood_usbnet.c, 10.77.0.2 and a DHCP
+ * server for the computer): the phone 10.77.0.2/24 on this interface next to 169.254.7.2, and the PC given 10.77.0.1 by
+ * the few lines below (OFFER to DISCOVER, ACK to REQUEST; no router, no DNS: the PC's own network stays its own). iOS's
+ * IPConfiguration manages 169.254/16 itself (one link-local interface at a time): when the Wi-Fi's DHCP failed (12-13)
+ * the cable's 169.254.7.2 stopped answering. 10.77.0.2 is outside that.
+ */
+#define ZU_PHONE_IP     0x0a4d0002u     /* 10.77.0.2 */
+#define ZU_PC_IP        0x0a4d0001u     /* 10.77.0.1 */
+#define ZU_NET_MASK     0xffffff00u
+
+static uint32_t zu_dhcp_said;
+
+static void
+zu_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static uint16_t
+zu_ip_sum(const uint8_t *p, size_t n)
+{
+	uint32_t s = 0;
+
+	for (size_t i = 0; i + 1 < n; i += 2) {
+		s += (uint32_t)(p[i] << 8 | p[i + 1]);
+	}
+	while (s >> 16) {
+		s = (s & 0xffff) + (s >> 16);
+	}
+	return (uint16_t)~s;
+}
+
+/* A DHCP request from the PC (UDP 68 to 67)? Answered here, and true: not handed to the stack. */
+static bool
+zu_dhcp(const uint8_t *f, uint32_t len)
+{
+	const uint8_t *ip = f + 14, *udp, *bp, *o, *end = f + len;
+	uint8_t kind = 0, out[14 + 20 + 8 + 300], *oi = out + 14, *ou = oi + 20, *ob = ou + 8, *w;
+
+	if (len < 14 + 20 + 8 + 240 || f[12] != 0x08 || f[13] != 0x00 || (ip[0] >> 4) != 4 || ip[9] != 17) {
+		return false;
+	}
+	udp = ip + 4 * (ip[0] & 0xf);
+	if (udp + 8 + 240 > end || (udp[0] << 8 | udp[1]) != 68 || (udp[2] << 8 | udp[3]) != 67) {
+		return false;
+	}
+	bp = udp + 8;
+	if (bp[0] != 1 || bp[236] != 99 || bp[237] != 130 || bp[238] != 83 || bp[239] != 99) {
+		return true;
+	}
+	for (o = bp + 240; o < end && *o != 255;) {
+		if (*o == 0) {
+			o++;
+			continue;
+		}
+		if (o + 2 > end || o + 2 + o[1] > end) {
+			break;
+		}
+		if (o[0] == 53 && o[1] == 1) {
+			kind = o[2];
+		}
+		o += 2 + o[1];
+	}
+	if (kind != 1 && kind != 3) {           /* DISCOVER and REQUEST answered; the rest needs nothing */
+		return true;
+	}
+	bzero(out, sizeof(out));
+	memset(out, 0xff, 6);
+	memcpy(out + 6, zu_link.address, 6);
+	out[12] = 0x08;
+	ob[0] = 2; ob[1] = 1; ob[2] = 6;        /* BOOTREPLY, Ethernet */
+	memcpy(ob + 4, bp + 4, 4);              /* xid */
+	memcpy(ob + 10, bp + 10, 2);            /* flags */
+	zu_be32(ob + 16, ZU_PC_IP);             /* yiaddr */
+	zu_be32(ob + 20, ZU_PHONE_IP);          /* siaddr */
+	memcpy(ob + 28, bp + 28, 16);           /* chaddr */
+	ob[236] = 99; ob[237] = 130; ob[238] = 83; ob[239] = 99;
+	w = ob + 240;
+	*w++ = 53; *w++ = 1; *w++ = kind == 1 ? 2 : 5;            /* OFFER / ACK */
+	*w++ = 54; *w++ = 4; zu_be32(w, ZU_PHONE_IP); w += 4;      /* server */
+	*w++ = 51; *w++ = 4; zu_be32(w, 86400); w += 4;            /* lease: a day */
+	*w++ = 1; *w++ = 4; zu_be32(w, ZU_NET_MASK); w += 4;
+	*w++ = 255;
+	ou[1] = 67; ou[3] = 68; ou[4] = (uint8_t)((8 + 300) >> 8); ou[5] = (uint8_t)(8 + 300);  /* no UDP checksum */
+	oi[0] = 0x45; oi[2] = (uint8_t)((20 + 8 + 300) >> 8); oi[3] = (uint8_t)(20 + 8 + 300); oi[8] = 64; oi[9] = 17;
+	zu_be32(oi + 12, ZU_PHONE_IP);
+	zu_be32(oi + 16, 0xffffffffu);
+	{
+		uint16_t sum = zu_ip_sum(oi, 20);
+
+		oi[10] = (uint8_t)(sum >> 8); oi[11] = (uint8_t)sum;
+	}
+	lck_mtx_lock(zu.lock);
+	if (zu.txq_count < ZU_TXQ) {
+		unsigned slot = (zu.txq_head + zu.txq_count) % ZU_TXQ;
+
+		memcpy(zu.txq[slot], out, sizeof(out));
+		zu.txq_len[slot] = (uint16_t)sizeof(out);
+		zu.txq_count++;
+	}
+	lck_mtx_unlock(zu.lock);
+	if (zu_dhcp_said++ < 16) {
+		printf("usbnet: DHCP %s to the PC: 10.77.0.1 (the phone: ssh root@10.77.0.2)\n", kind == 1 ? "OFFER" : "ACK");
+	}
+	return true;
+}
 
 static void
 zu_set_link(bool up)
@@ -468,7 +632,7 @@ zu_set_link(bool up)
 		zu.tx_busy = false;
 	}
 	printf("usbnet: link %s\n", up ? "UP: the host has selected the data interface" : "down");
-	hakios_net_link_state(up);
+	hakios_net_link_state_unit(zu_unit, up);
 }
 
 /* 169.254.7.2/16 on en0. */
@@ -481,7 +645,7 @@ zu_address(void)
 	errno_t err;
 
 	bzero(&ifra, sizeof(ifra));
-	snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en0");
+	snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en%u", zu_unit);
 	a = (struct sockaddr_in *)&ifra.ifra_addr;
 	a->sin_len = sizeof(*a); a->sin_family = AF_INET; a->sin_addr.s_addr = htonl(0xa9fe0702);       /* 169.254.7.2 */
 	a = (struct sockaddr_in *)&ifra.ifra_mask;
@@ -491,7 +655,10 @@ zu_address(void)
 	{
 		ifnet_t ifp = NULL;
 
-		if (ifnet_find_by_name("en0", &ifp) == 0 && ifp != NULL) {
+		char name[8];
+
+		snprintf(name, sizeof(name), "en%u", zu_unit);
+		if (ifnet_find_by_name(name, &ifp) == 0 && ifp != NULL) {
 			(void)proto_plumb(PF_INET, ifp);        /* (EEXIST when configd has done it) */
 			ifnet_release(ifp);
 		}
@@ -502,7 +669,24 @@ zu_address(void)
 		sock_close(so);
 	}
 	zu.addressed = err == 0;
-	printf("usbnet: en0 169.254.7.2/16 %s (%d): from the PC, ssh root@169.254.7.2\n", err ? "NOT set" : "set", err);
+	printf("usbnet: en%u 169.254.7.2/16 %s (%d): from the PC, ssh root@169.254.7.2\n", zu_unit, err ? "NOT set" : "set", err);
+	{
+		errno_t e2;
+
+		a = (struct sockaddr_in *)&ifra.ifra_addr;
+		a->sin_addr.s_addr = htonl(ZU_PHONE_IP);
+		a = (struct sockaddr_in *)&ifra.ifra_mask;
+		a->sin_addr.s_addr = htonl(ZU_NET_MASK);
+		a = (struct sockaddr_in *)&ifra.ifra_broadaddr;
+		a->sin_addr.s_addr = htonl(ZU_PHONE_IP | ~ZU_NET_MASK);
+		e2 = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
+		if (e2 == 0) {
+			e2 = sock_ioctl(so, SIOCAIFADDR, &ifra);
+			sock_close(so);
+		}
+		printf("usbnet: en%u 10.77.0.2/24 %s (%d): the PC gets 10.77.0.1 by DHCP, ssh root@10.77.0.2\n", zu_unit,
+		    e2 ? "NOT set" : "set", e2);
+	}
 }
 
 /* ---- endpoint 0 ---------------------------------------------------------------------------------------------- */
@@ -595,6 +779,8 @@ zu_setup(void)
 	} else if (req == 9) {                  /* SET_CONFIGURATION */
 		if (value == 1) {
 			zu_configure();
+		} else if (value == 0 && zu.configured) {
+			zu_forget_host("unconfigured");
 		}
 	} else if (req == 8) {                  /* GET_CONFIGURATION */
 		data[0] = zu.configured ? 1 : 0; n = 1;
@@ -641,19 +827,22 @@ zu_event(uint32_t ev)
 
 		if (type == 1) {                /* bus reset */
 			zu_wr(DCFG, zu_rd(DCFG) & ~(0x7fu << 3));
-			zu_set_link(false);
-			printf("usbnet: bus reset\n");
+			zu_forget_host("bus reset");
 		} else if (type == 2) {         /* connect done: ep0's packets are 64 bytes at high speed */
 			zu_epcmd(0, DEPCMD_SETEPCONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10), 0);
 			zu_epcmd(1, DEPCMD_SETEPCONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10) | (1u << 25), 0);
 			printf("usbnet: connected to a host, speed %u\n", zu_rd(DSTS) & 7);
 		} else if (type == 0) {
-			zu_set_link(false);
-			printf("usbnet: disconnected\n");
+			zu_wr(DCFG, zu_rd(DCFG) & ~(0x7fu << 3));
+			zu_forget_host("disconnected");
 		}
 		return;
 	}
 	unsigned ep = (ev >> 1) & 0x1f, type = (ev >> 6) & 0xf, status = (ev >> 12) & 0xf;
+
+	if (type == 1 && ep < 6) {
+		zu.xfer[ep] = 0;                /* XferComplete: the transfer (its last TRB) is over, its resource free */
+	}
 
 	if (ep == EP_RX && type == 1) {
 		zu_rx_done();
@@ -697,13 +886,42 @@ zu_event(uint32_t ev)
 	}
 }
 
+/*
+ * The cable back (12-13): unplugged, the PHY loses its state (Google's driver brings it up at every plug) and the controller
+ * hears nothing more -- no disconnect, no reset; the PC saw no device at all until a reboot. The charger's look at VBUS
+ * (zc_policy, every 10 s) sets zu_replug when VBUS comes back; this thread then forgets the host and brings the PHY and the
+ * controller up again as at boot.
+ */
+static volatile int zu_replug;
+static void zu_phy_up(void);
+static bool zu_core_start(void);
+
+static void
+zu_restart(void)
+{
+	zu_set_link(false);
+	zu.configured = false;
+	zu.data_alt = 0;
+	zu.tx_busy = false;
+	zu.int_busy = false;
+	zu.notify_next = -1;
+	for (unsigned ep = 0; ep < 6; ep++) {
+		zu.xfer[ep] = 0;
+	}
+	zu.resets++;
+	zu_phy_up();
+	printf("usbnet: the cable is back: PHY and controller started again (%s)\n", zu_core_start() ? "running" : "FAILED");
+}
+
 static void
 zu_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint64_t ticks = 0;
+	unsigned quiet = 0;             /* looks in a row with nothing to do: past 200, one look every 10 ms (12-13, power) */
 
 	for (;;) {
 		uint32_t count = zu_rd(GEVNTCOUNT) & 0xffff;
+		const uint64_t frames_before = zu.rx_frames + zu.tx_frames;
 
 		if (count) {
 			zu_sync(ZU_EVT, ZU_EVT_SIZE);
@@ -716,6 +934,11 @@ zu_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			zu_wr(GEVNTCOUNT, count);
 		}
+		if (zu_replug) {
+			zu_replug = 0;
+			zu_restart();
+			continue;
+		}
 		zu_tx_kick();
 		if (zu.want_address) {
 			zu.want_address = false;
@@ -725,7 +948,8 @@ zu_thread(__unused void *parameter, __unused wait_result_t result)
 			printf("usbnet: %llu events, %llu frames in, %llu out, %llu bad NTBs\n", zu.events, zu.rx_frames,
 			    zu.tx_frames, zu.rx_bad);
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
+		quiet = count != 0 || zu.rx_frames + zu.tx_frames != frames_before || zu.tx_busy ? 0 : quiet + 1;
+		delay_for_interval(quiet > 200 ? 10 : 1, NSEC_PER_MSEC);
 	}
 }
 
@@ -1037,6 +1261,56 @@ zr_boot(void)
 static bool zd_bl_send(uint32_t raw);
 extern void hakios_backlight_set_hook(bool (*send)(uint32_t raw), uint32_t raw_min, uint32_t raw_max, uint32_t raw_restore);
 
+static void zu_gov_boot(void *arg, wait_result_t wr);
+
+/*
+ * The device controller started (at boot, and again when the cable comes back): stopped, soft-reset, device mode, the
+ * event buffer from its start, ep0 waiting for a SETUP, run.
+ */
+static bool
+zu_core_start(void)
+{
+	unsigned i;
+
+	zu.evt_pos = 0;
+	/* the device controller restarted; the PHY and the rest as ABL left them */
+	zu_wr(DCTL, zu_rd(DCTL) & ~DCTL_RUN_STOP);
+	for (i = 0; i < 100 && !(zu_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+		delay(1000);
+	}
+	zu_wr(DCTL, DCTL_CSFTRST);
+	for (i = 0; i < 500 && (zu_rd(DCTL) & DCTL_CSFTRST); i++) {
+		delay(1000);
+	}
+	if (zu_rd(DCTL) & DCTL_CSFTRST) {
+		printf("usbnet: the controller's soft reset did not finish: no USB network\n");
+		return false;
+	}
+	zu_wr(GCTL, (zu_rd(GCTL) & ~(3u << 12)) | (2u << 12));     /* device mode */
+	zu_wr(GEVNTADRLO, (uint32_t)(zu.dma_pa + ZU_EVT));
+	zu_wr(GEVNTADRHI, (uint32_t)((zu.dma_pa + ZU_EVT) >> 32));
+	zu_wr(GEVNTSIZ, (1u << 31) | ZU_EVT_SIZE);                  /* its interrupt masked: polled */
+	zu_wr(GEVNTCOUNT, zu_rd(GEVNTCOUNT) & 0xffff);
+	zu_wr(DCFG, zu_rd(DCFG) & ~(7u | (0x7fu << 3)));           /* high speed, address 0 */
+	zu_wr(DEVTEN, 0x7);                                         /* disconnect, reset, connect done */
+	if (zu_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
+	    zu_epcmd(0, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10), 0) ||
+	    zu_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
+	    zu_epcmd(1, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10) | (1u << 25), 0) ||
+	    zu_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+		printf("usbnet: endpoint 0 could not be set up: no USB network\n");
+		return false;
+	}
+	zu_wr(DALEPENA, 0x3);
+	zu_start_setup();
+	zu_wr(DCTL, zu_rd(DCTL) | DCTL_RUN_STOP);
+	for (i = 0; i < 500 && (zu_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+		delay(1000);
+	}
+	printf("usbnet: running (DSTS %#x), buffers at %#llx: waiting for the PC\n", zu_rd(DSTS), zu.dma_pa);
+	return true;
+}
+
 void
 hakios_zuma_usb_net_init(void)
 {
@@ -1045,9 +1319,29 @@ hakios_zuma_usb_net_init(void)
 	thread_t thread;
 	int i;
 
+	{
+		/* the governor and its heat guard, whatever happens to the USB network below */
+		thread_t gov_boot;
+
+		if (kernel_thread_start(zu_gov_boot, NULL, &gov_boot) == KERN_SUCCESS) {
+			thread_deallocate(gov_boot);
+		}
+	}
 	hakios_zuma_battery_init();     /* (boot-arg zbatt=1; started here, as this file is caiman's) */
 	zr_boot();
-	hakios_backlight_set_hook(zd_bl_send, 176, 3271, 1209);  /* (used only with bl_backend=hook) */
+	{
+		/*
+		 * The panel's whole normal range, DBV 176..3271 (2..1250 nits; HBM above is never asked for). Boot-arg zd_dbv_max=N
+		 * lowers the top (a test).
+		 */
+		uint32_t dbv_max = 3271;
+
+		(void)PE_parse_boot_argn("zd_dbv_max", &dbv_max, sizeof(dbv_max));
+		if (dbv_max < 1209 || dbv_max > 3271) {
+			dbv_max = 3271;
+		}
+		hakios_backlight_set_hook(zd_bl_send, 176, dbv_max, 1209);       /* (ZD_DBV_MIN, ZD_DBV_BOOT, below) */
+	}  /* (used only with bl_backend=hook) */
 	hakios_halt_restart_hook = zu_halt_restart;    /* (caiman's, as this file is) */
 	hakios_reboot_begin_hook = zu_reboot_begin;
 	if (!PE_parse_boot_argn("usbnet", &enabled, sizeof(enabled)) || enabled == 0) {
@@ -1079,46 +1373,19 @@ hakios_zuma_usb_net_init(void)
 	zu_sync(0, ZU_DMA_SIZE);
 	zu.lock = lck_mtx_alloc_init(&zu_lck_grp, LCK_ATTR_NULL);
 	zu.notify_next = -1;
+	(void)PE_parse_boot_argn("usbnet_unit", &zu_unit, sizeof(zu_unit));
+	if (zu_unit >= HAKIOS_NET_UNITS) {
+		zu_unit = 0;
+	}
+	zu_link.unit = zu_unit;
 	if (!hakios_net_attach(&zu_link)) {
-		printf("usbnet: en0 is taken already: no USB network\n");
+		printf("usbnet: en%u is taken already: no USB network\n", zu_unit);
 		return;
 	}
 
-	/* the device controller restarted; the PHY and the rest as ABL left them */
-	zu_wr(DCTL, zu_rd(DCTL) & ~DCTL_RUN_STOP);
-	for (i = 0; i < 100 && !(zu_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
-		delay(1000);
-	}
-	zu_wr(DCTL, DCTL_CSFTRST);
-	for (i = 0; i < 500 && (zu_rd(DCTL) & DCTL_CSFTRST); i++) {
-		delay(1000);
-	}
-	if (zu_rd(DCTL) & DCTL_CSFTRST) {
-		printf("usbnet: the controller's soft reset did not finish: no USB network\n");
+	if (!zu_core_start()) {
 		return;
 	}
-	zu_wr(GCTL, (zu_rd(GCTL) & ~(3u << 12)) | (2u << 12));     /* device mode */
-	zu_wr(GEVNTADRLO, (uint32_t)(zu.dma_pa + ZU_EVT));
-	zu_wr(GEVNTADRHI, (uint32_t)((zu.dma_pa + ZU_EVT) >> 32));
-	zu_wr(GEVNTSIZ, (1u << 31) | ZU_EVT_SIZE);                  /* its interrupt masked: polled */
-	zu_wr(GEVNTCOUNT, zu_rd(GEVNTCOUNT) & 0xffff);
-	zu_wr(DCFG, zu_rd(DCFG) & ~(7u | (0x7fu << 3)));           /* high speed, address 0 */
-	zu_wr(DEVTEN, 0x7);                                         /* disconnect, reset, connect done */
-	if (zu_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
-	    zu_epcmd(0, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10), 0) ||
-	    zu_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
-	    zu_epcmd(1, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10) | (1u << 25), 0) ||
-	    zu_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
-		printf("usbnet: endpoint 0 could not be set up: no USB network\n");
-		return;
-	}
-	zu_wr(DALEPENA, 0x3);
-	zu_start_setup();
-	zu_wr(DCTL, zu_rd(DCTL) | DCTL_RUN_STOP);
-	for (i = 0; i < 500 && (zu_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
-		delay(1000);
-	}
-	printf("usbnet: running (DSTS %#x), buffers at %#llx: waiting for the PC\n", zu_rd(DSTS), zu.dma_pa);
 	if (kernel_thread_start(zu_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
@@ -1427,7 +1694,7 @@ static const uint32_t zu_gov_ladder[3][ZU_GOV_LEVELS] = {
 	{ 600000, 1065000, 1500000, 1800000, 2600000 },          /* CPUCL1, A720 */
 	{ 700000, 1164000, 1600000, 2000000, 3105000 },          /* CPUCL2, X4 */
 };
-/* The row a touch boost takes: row 4 while the hottest core cluster is under 62 C, the governor's cap from 68 C (zu_thermal_step). */
+/* The row a touch boost takes: the top row at thermal stage 0, the governor's cap from stage 1 (zu_thermal_step). */
 static unsigned zu_gov_boost_row = 3;
 static int zu_gov_on;
 static bool zu_gov_started;
@@ -1510,36 +1777,84 @@ zu_tmu_read(unsigned zone)
 	return (cmd[1] >> 24) & 0xff;
 }
 
+extern int hakios_battery_temperature(void);
+static uint32_t zu_gpu_khz_top = 900000, zu_gpu_khz_now;
+static unsigned zu_th_stage, zu_th_cool, zu_th_crit, zu_th_up;
+static int zu_th_batt;
+
+/*
+ * Heat (2026-12-13): a stage from the hottest of the TMU's four zones (the GPU's included); the battery (the fuel gauge's)
+ * only as an emergency brake. (The first version throttled on a battery of 39-43 C, which a phone in ordinary use and
+ * charging sits at: stage 3 with the chips at 50 C, the UI lagging. Android's first CPU trips are about 75 C.)
+ *   stage 0  zones < 75 C, battery < 47 C   CPU clusters up to row 3, the GPU at its top (d8_khz, 900 MHz)
+ *   stage 1  zones >= 75 C or battery >= 47 C  every cluster's cap one row down, the GPU about 700 MHz
+ *   stage 2  zones >= 82 C or battery >= 48 C  two rows down, the GPU about 500 MHz
+ *   stage 3  zones >= 88 C or battery >= 49 C  the lowest row, the GPU about 300 MHz
+ * Hotter after 2 readings in a row; cooler one stage after 5 s under 70 C and a battery under 46 C (a battery at 45 C held stage 3). At stage 0 the touch boost is the full row.
+ * Cool without cost stays: the charge current drops from a 40 C battery (zc_policy).
+ * And at 100 C or a battery of 52 C for 5 readings in a row the phone is switched off.
+ */
 static void
 zu_thermal_step(void)
 {
-	unsigned hottest = 0, cap;
+	unsigned hottest = 0, want, cap;
+	int batt = hakios_battery_temperature();
 
 	for (unsigned z = 0; z < 4; z++) {
 		zu_temp[z] = zu_tmu_read(z);
-		if (z < 3 && zu_temp[z] > hottest && zu_temp[z] < 150) {
+		if (zu_temp[z] > hottest && zu_temp[z] < 150) {
 			hottest = zu_temp[z];
 		}
 	}
-	if (hottest == 0) {
+	if (batt < -40 || batt > 120) {
+		batt = -273;
+	}
+	zu_th_batt = batt;
+	if (hottest == 0 && batt == -273) {
 		return;
 	}
-	cap = zu_gov_cap[2];
-	if (hottest >= 90) {
-		cap = 1;
-	} else if (hottest >= 80) {
-		cap = cap > 2 ? 2 : cap;
-	} else if (hottest < 72) {
-		cap = 3;
+	want = (hottest >= 88 || batt >= 49) ? 3 : (hottest >= 82 || batt >= 48) ? 2 : (hottest >= 75 || batt >= 47) ? 1 : 0;
+	if (want <= zu_th_stage) {
+		zu_th_up = 0;
 	}
-	if (cap != zu_gov_cap[2]) {
-		printf("cpugov: %u C at the hottest core cluster: the clocks' cap is row %u of %u\n", hottest, cap, ZU_GOV_LEVELS - 1);
+	if (want > zu_th_stage && ++zu_th_up < 2) {
+		/* (one reading alone does not raise it: a boot's 1 s spike to 89 C held stage 3 for good, 12-13) */
+	} else if (want > zu_th_stage) {
+		zu_th_up = 0;
+		zu_th_stage = want;
+		zu_th_cool = 0;
+		printf("thermal: %u C at the hottest zone, battery %d C: stage %u (hotter)\n", hottest, batt, zu_th_stage);
+	} else if (zu_th_stage > 0 && hottest < 70 && batt < 46) {
+		if (++zu_th_cool >= 5) {
+			zu_th_cool = 0;
+			zu_th_stage--;
+			printf("thermal: %u C at the hottest zone, battery %d C: stage %u (cooler)\n", hottest, batt, zu_th_stage);
+		}
+	} else {
+		zu_th_cool = 0;
 	}
-	zu_gov_cap[1] = zu_gov_cap[2] = cap;
-	if (hottest >= 68 || cap < 3) {
-		zu_gov_boost_row = cap;
-	} else if (hottest < 62) {
-		zu_gov_boost_row = ZU_GOV_LEVELS - 1;
+	cap = 3 - zu_th_stage;
+	zu_gov_cap[0] = zu_gov_cap[1] = zu_gov_cap[2] = cap;
+	zu_gov_boost_row = zu_th_stage > 0 ? cap : ZU_GOV_LEVELS - 1;
+	{
+		static const uint32_t gpu_khz[4] = { 0, 700000, 500000, 300000 };
+		uint32_t g = zu_th_stage == 0 ? zu_gpu_khz_top : gpu_khz[zu_th_stage];
+
+		if (zu_gpu_khz_top != 0 && g != 0 && g != zu_gpu_khz_now) {
+			uint32_t cmd[4] = { 8, g, 0, 0 };
+
+			if (zu_dvfs_xfer(cmd) == 0) {
+				zu_gpu_khz_now = g;
+			}
+		}
+	}
+	if (hottest >= 100 || batt >= 52) {
+		if (++zu_th_crit >= 5) {
+			printf("thermal: %u C, battery %d C for 5 s: POWER OFF\n", hottest, batt);
+			zu_power(3);
+		}
+	} else {
+		zu_th_crit = 0;
 	}
 }
 
@@ -1636,7 +1951,8 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 			if (mif_idle != 0) {
 				if (!zu_gov_on || busy) {
 					mif_quiet = 0;
-					want = 2028000;
+					/* hot (zu_thermal_step's stage): the memory clock held lower too */
+					want = zu_th_stage >= 2 ? mif_idle : zu_th_stage == 1 ? 1352000 : 2028000;
 				} else if (quiet && ++mif_quiet >= 20) {
 					want = mif_idle;
 				} else if (!quiet) {
@@ -1656,20 +1972,12 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 
 static int zd_panel_120(void);
 
-static int
-zu_cpugov_sysctl SYSCTL_HANDLER_ARGS
+/* The governor and its heat guard: started at boot (zu_gov_boot), or by the first write of kern.hakios.cpugov. */
+static void
+zu_gov_start(void)
 {
-#pragma unused(oidp, arg1, arg2)
-	int value = zu_gov_on, error = sysctl_handle_int(oidp, &value, 0, req);
 	thread_t thread;
 
-	if (error != 0 || req->newptr == USER_ADDR_NULL) {
-		return error;
-	}
-	if (proc_suser(current_proc()) != 0) {
-		return EPERM;
-	}
-	zu_gov_on = value != 0;
 	if (!zu_gov_started && kernel_thread_start(zu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
 		uint32_t d7 = 600000;
 
@@ -1697,6 +2005,8 @@ zu_cpugov_sysctl SYSCTL_HANDLER_ARGS
 			uint32_t d8 = 900000;
 
 			(void) PE_parse_boot_argn("d8_khz", &d8, sizeof(d8));
+			zu_gpu_khz_top = d8;
+			zu_gpu_khz_now = d8;
 			if (d8 != 0) {
 				uint32_t cmd[4] = { 8, d8, 0, 0 };
 				int r = zu_dvfs_xfer(cmd);
@@ -1712,6 +2022,33 @@ zu_cpugov_sysctl SYSCTL_HANDLER_ARGS
 			}
 		}
 	}
+}
+
+/* 30 s into the boot the governor (and so the heat guard) runs whether or not anything asked for it: following the load. */
+static void
+zu_gov_boot(void *arg __unused, wait_result_t wr __unused)
+{
+	delay_for_interval(30, NSEC_PER_SEC);
+	if (!zu_gov_started) {
+		zu_gov_on = 1;
+		zu_gov_start();
+	}
+}
+
+static int
+zu_cpugov_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = zu_gov_on, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	zu_gov_on = value != 0;
+	zu_gov_start();
 	return 0;
 }
 
@@ -1745,8 +2082,8 @@ zu_temps_sysctl SYSCTL_HANDLER_ARGS
 			zu_temp[z] = zu_tmu_read(z);
 		}
 	}
-	n = snprintf(out, sizeof(out), "big %u mid %u little %u gpu %u (C); %llu reads, %llu failed", zu_temp[0], zu_temp[1], zu_temp[2],
-	    zu_temp[3], zu_tmu_reads, zu_tmu_fails);
+	n = snprintf(out, sizeof(out), "big %u mid %u little %u gpu %u (C); battery %d; stage %u; %llu reads, %llu failed", zu_temp[0],
+	    zu_temp[1], zu_temp[2], zu_temp[3], zu_th_batt, zu_th_stage, zu_tmu_reads, zu_tmu_fails);
 	return SYSCTL_OUT(req, out, (size_t)n + 1);
 }
 
@@ -2696,7 +3033,8 @@ zc_policy(int32_t temp_hundredths)
 		adv = 0;
 	}
 	ilim = adv == 3 ? 0x77 : adv == 2 ? 0x3b : 0x13;
-	cc = (temp_hundredths >= 1000 && temp_hundredths <= 4000) ? 0x28 : 0x1d;
+	/* 2 A between 10 and 40 C; above, 0.5 A and from 43 C 0.1 A (heat, 12-13); below 10 C the bootloader's 1.45 A */
+	cc = temp_hundredths > 4300 ? 0x02 : temp_hundredths > 4000 ? 0x0a : temp_hundredths >= 1000 ? 0x28 : 0x1d;
 	(void)zc_read(0xc5, &now_ilim);
 	(void)zc_read(0xbe, &now_cc);
 	if (enabled && adv != 0) {
@@ -2715,6 +3053,9 @@ zc_policy(int32_t temp_hundredths)
 	snprintf(zc_state, sizeof(zc_state), "CC_STATUS %#x POWER_STATUS %#x: %s, VBUS %s; input limit %#x, charge current %#x%s",
 	    st[0], st[1], adv == 3 ? "3.0 A source" : adv == 2 ? "1.5 A source" : adv == 1 ? "default USB source" : "no source",
 	    (st[1] & 4) ? "on" : "off", ilim, cc, enabled ? "" : " (zcharge=0: not applied)");
+	if (zc_vbus_last == 0 && (st[1] & 4)) {
+		zu_replug = 1;     /* the cable back: zu_thread starts the USB side again */
+	}
 	zc_vbus_last = (st[1] & 4) ? 1 : 0;
 	return (st[1] & 4) ? 1 : 0;
 }

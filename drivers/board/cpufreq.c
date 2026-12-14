@@ -751,8 +751,21 @@ park_start(void)
 {
 	uint32_t on = 1;
 	thread_t thread;
+	extern char sched_string[];     /* osfmk/kern/sched_prim.c: kern.sched's text, set in sched_init */
+	const char *sched = sched_string;
 
+	/*
+	 * Parking is for Clutch, which sends the UI anywhere. The Edge scheduler (the 27 kernel on caiman) knows the
+	 * Performance and Efficiency levels and keeps the UI on the former by itself: parked, the three Efficiency cores
+	 * did nothing at all and every background job ran on the Performance ones -- about 1 A from the battery, the phone
+	 * flat in two hours (12-13). With Edge, off unless park_small=1.
+	 */
+	if (strncmp(sched, "edge", 4) == 0) {
+		on = 0;
+	}
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
+	printf("cpufreq: scheduler %s: small cores %s\n", sched[0] ? sched : "?", on ? "parked while the big ones have room" :
+	    "left to the scheduler");
 	park_wanted = on != 0;
 	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

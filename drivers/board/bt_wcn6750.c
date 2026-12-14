@@ -222,6 +222,14 @@ static int bt_state;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
     "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+
+/* the same state, set by another board's Bluetooth driver (zuma_bt.c) */
+void board_bt_set_state(int state);
+void
+board_bt_set_state(int state)
+{
+	bt_state = state;
+}
 static bool leaving;                    /* on the way back to the loader: no sleeping, no locks */
 static bool en_changed, pins_changed, uart_changed, rcg_changed;
 static uint32_t added_votes, saved_pins[6], saved_rcg[5], saved_clk_sel;

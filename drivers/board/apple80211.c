@@ -535,6 +535,25 @@ get(struct apple80211req *request)
 	case 9:                                 /* its access point's address */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, state->bss.bssid, 6);
 		break;
+	case 29: {
+		/*
+		 * The last deauthentication: a version, the reason (802.11's; 0, none) and the access point's address, 16 bytes.
+		 * iOS 27's wifid asks right after event 9 (it asks for no ASSOCIATE_RESULT) and took the refusal for a failed
+		 * join: "Failed to join" over a working link (12-13).
+		 */
+		struct {
+			uint32_t version;
+			uint32_t reason;
+			uint8_t address[6];
+			uint8_t pad[2];
+		} answer = { .version = 1 };
+
+		if (state->phase == HAKIOS_STA_JOINED) {
+			memcpy(answer.address, state->bss.bssid, 6);
+		}
+		error = give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 4: {                               /* its channel */
 		struct {
 			uint32_t version;
@@ -692,6 +711,32 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
+	}
+	/*
+	 * iOS 27's request (656 bytes; 592 before): mode and the two authentication kinds are 32 bits each, so everything from
+	 * the name's length on is 4 bytes later (found 12-13 from the request's shape, its text blanked): version 0, mode 4,
+	 * authentication lower 8 / upper 12, name length 16, name 20, BSSID 52, key version 60, length 64, kind 68, key 76.
+	 */
+	if (request->req_len >= 656) {
+		uint8_t *raw = kalloc_data(offsetof(struct apple80211_assoc, rest) + 4, Z_WAITOK | Z_ZERO);
+		uint32_t v[4];
+
+		if (raw == NULL || (error = copyin(request->req_data, raw, offsetof(struct apple80211_assoc, rest) + 4)) != 0) {
+			error = raw == NULL ? ENOMEM : error;
+			if (raw != NULL) {
+				kfree_data(raw, offsetof(struct apple80211_assoc, rest) + 4);
+			}
+			goto out;
+		}
+		memcpy(v, raw, sizeof(v));
+		asked->version = v[0];
+		asked->mode = (uint16_t)v[1];
+		asked->auth_lower = (uint16_t)v[2];
+		asked->auth_upper = (uint16_t)v[3];
+		memcpy((uint8_t *)asked + offsetof(struct apple80211_assoc, ssid_length), raw + 16,
+		    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
+		bzero(raw, offsetof(struct apple80211_assoc, rest) + 4);
+		kfree_data(raw, offsetof(struct apple80211_assoc, rest) + 4);
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
@@ -881,7 +926,42 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		lck_mtx_lock(&apple80211_lock);
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		{
+			/*
+			 * The outcome rides on the event (12-13). iOS 27's IO80211 framework (__eventRead -> its assoc-done parser,
+			 * read in the dyld cache) takes, after the interface's name, a structure of 0x21c bytes: ten records of
+			 * 0x34 bytes (an access point's address first), then words at 0x208, 0x210, 0x214, 0x218. With the word at
+			 * 0x218 non-zero the result is the word at 0x214 (Apple80211's: 1 joined, 2.. failures; anything else
+			 * -3902, "unknown"), with it 0 the framework asks ASSOCIATE_RESULT (21). A bare event, or a short one, left
+			 * both past the end: -3902, "Failed to join" over a working link. The word at 0x210 is left 0 (it maps
+			 * only 1000..1010).
+			 */
+			struct {
+				struct {
+					uint8_t address[6];
+					uint8_t rest[0x34 - 6];
+				} tried[10];
+				uint32_t w208, w20c, w210, result, have_result;
+			} *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
+			struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+
+			_Static_assert(sizeof(*result) == 0x21c, "the assoc-done payload's size");
+			if (result != NULL) {
+				result->result = (uint32_t)join_result;
+				result->have_result = 1;
+				if (state != NULL && status == 0) {
+					hakios_sta_state(state);
+					memcpy(result->tried[0].address, state->bss.bssid, 6);
+				}
+				post(EVENT_ASSOC_DONE, result, sizeof(*result));
+				kfree_data(result, sizeof(*result));
+			} else {
+				post(EVENT_ASSOC_DONE, NULL, 0);
+			}
+			if (state != NULL) {
+				kfree_data(state, sizeof(*state));
+			}
+		}
 		break;
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,

@@ -726,3 +726,8 @@ hakios_buttons_init(void)
 
 /* the Pixel 9 Pro's touch screen (touch_zuma=1): its own file, compiled with this one */
 #include "zuma_touch.c"
+/* its Bluetooth (zbt=N) */
+#include <sys/board/bt.h>
+#include "zuma_bt.c"
+/* its Wi-Fi's PCIe link (zpcie=N) */
+#include "zuma_pcie.c"

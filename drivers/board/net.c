@@ -231,6 +231,22 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	}
 	switch (command) {
 	case SIOCSIFADDR:
+		if (n->link->wireless && data != NULL) {
+			/*
+			 * No IPv4 link-local (169.254/16) on the radio: the USB network is 169.254.7.2/16 (board/zuma_usb_net.c),
+			 * and a self-assigned 169.254 address here when DHCP gets no answer takes that subnet's route off the cable:
+			 * SSH from the PC goes dead (12-13). Refused, the address is not added (in_ifinit gives up on an error).
+			 */
+			struct sockaddr_storage ss;
+
+			bzero(&ss, sizeof(ss));
+			if (ifaddr_address((ifaddr_t)data, (struct sockaddr *)&ss, sizeof(ss)) == 0 && ss.ss_family == AF_INET &&
+			    (ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr) & 0xffff0000u) == 0xa9fe0000u) {
+				printf("net: en%u: a link-local IPv4 address (169.254/16) refused: that subnet is the USB cable's\n", n->unit);
+				error = EADDRNOTAVAIL;
+				break;
+			}
+		}
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
 	case SIOCSIFFLAGS:

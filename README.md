@@ -60,7 +60,14 @@ Build, flash and test scripts are in [`tools/`](tools/).
 - Battery percentage; charging (input limit follows the USB-C source's 0.5 / 1.5 / 3 A advertisement; no USB PD yet)
 - Clock kept across power-off (the S2MPG14 PMIC's RTC)
 - Power off and restart from iOS; Spotlight search
-- Not yet: Wi-Fi, audio, Bluetooth, sensors, cameras, modem; 7 of 8 cores (core 0 runs the loader's UFS service)
+- Wi-Fi (BCM4390 over PCIe): scans, joins WPA2 networks, DHCP, browsing and SSH; no false "Failed to join" pop-up.
+  Not yet: auto-join after a reboot; long heavy uploads can drop the link
+- Bluetooth: the controller comes up and bluetoothd stays running
+- Thermal guard: throttling steps at 75 / 82 / 88 °C on the chip, the battery (47-49 °C) as an emergency brake,
+  power-off at 100 °C or a 52 °C battery; full speed in normal use
+- Battery life: background work runs on the efficiency cores (about 450 mA with the screen on, was about 1 A)
+- USB network to the PC (10.77.0.0/24, the phone hands out the address); comes back after unplugging the cable
+- Not yet: audio, sensors, cameras, modem, setting a passcode; 7 of 8 cores (core 0 runs the loader's UFS service)
 
 ## Licences and credits
 

@@ -44,7 +44,35 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
  	int notused;
  	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
-@@ -15715,7 +15725,11 @@ OSKext::foreachKextInBacktrace(
+@@ -10400,7 +10410,15 @@ OSKext::handleRequest(
+ 	    predicate->isEqualTo(kKextRequestPredicateAuxKCBundleAvailable) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateDaemonReady)) {
+ 		if (!iokitDaemonAvailable()) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			/* hakios: iOS starts driverkitd on demand (Settings asks DriverKitAppServer); its request is refused. */
++			OSKextLog(NULL, kOSKextLogErrorLevel | kOSKextLogIPCFlag, "kext request '%s' refused: no driver is ever loaded here.",
++			    predicate->getCStringNoCopy());
++			result = kOSKextReturnUnsupported;
++			goto finish;
++#else
+ 			panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++#endif
+ 		}
+ 		if (hostPriv == HOST_PRIV_NULL) {
+ 			OSKextLog(/* kext */ NULL,
+@@ -12933,7 +12951,11 @@ OSKext::requestDaemonLaunch(
+ 		return kOSKextReturnInvalidArgument;
+ 	}
+ 	if (!iokitDaemonAvailable()) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		return kOSKextReturnUnsupported; /* hakios: no driver is ever loaded here */
++#else
+ 		panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++#endif
+ 	}
+ 
+ 	if (serverDUI != NULL) {
+@@ -15715,7 +15737,11 @@ OSKext::foreachKextInBacktrace(
  		IOLockLock(sKextSummariesLock);
  	}
  
@@ -445,6 +473,21 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -85,6 +85,11 @@ sched_realtime_timebase_init(void)
+ 	clock_interval_to_absolutetime_interval(50, NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
++	/* HakiOS: Core Audio asks for 1200 ticks, the 50 us above on Apple's 24 MHz counter. A faster counter (Tensor's is
++	 * 24.576 MHz: 1228 ticks) made that too little, and the audio server's IO threads were refused: no sound. */
++	if (min_rt_quantum > 1200 && min_rt_quantum < 1300) {
++		min_rt_quantum = 1200;
++	}
+ 
+ 	/* maximum rt computation (50 ms) */
+ 	clock_interval_to_absolutetime_interval(
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
@@ -588,3 +631,20 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,7 +172,12 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
+-#define ZONE_MAP_VA_SIZE        (24ULL << 30)
++/*
++ * HakiOS: half of Apple's 24 GiB. The address space is fixed, and what the zones reserve the
++ * kmem data ranges do not get: they were 1.8 GiB each, and GPU buffers filled both (YouTube),
++ * after which the HFS journal's kalloc_data() gave NULL. The zones may wire 3 GiB at most.
++ */
++#define ZONE_MAP_VA_SIZE        (12ULL << 30)
+ #endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {

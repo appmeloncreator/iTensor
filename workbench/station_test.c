@@ -331,7 +331,7 @@ lost_and_joined_again(void)
 	CHECK(had(HAKIOS_STA_JOIN_DONE, 0) && strcmp(calls, "join:home join:home join:home join:home ") == 0, "joined: %s", calls);
 }
 
-/* a network that was asked for once, not the standing one, is not joined again by itself */
+/* a network Darwin joined becomes the standing one: lost, it is joined again by itself (12-14); one that failed is not */
 static void
 lost_without_a_standing_network(void)
 {
@@ -341,8 +341,24 @@ lost_without_a_standing_network(void)
 	CHECK(hakios_sta_ask_join(&cafe) == 0, "asked");
 	WAIT_FOR(had(HAKIOS_STA_LINK, 1), 3000);
 	hakios_sta_lost(0);
+	WAIT_FOR(called("join:cafe join:cafe "), 10000);
+	CHECK(strcmp(calls, "join:cafe join:cafe ") == 0, "joined again: %s", calls);
+}
+
+/* a network Darwin asked for that could not be joined is not tried again by itself */
+static void
+failed_join_not_kept(void)
+{
+	struct hakios_sta_join cafe = network("cafe");
+
+	hakios_sta_attach(&radio);
+	join_error = EIO;
+	CHECK(hakios_sta_ask_join(&cafe) == 0, "asked");
+	WAIT_FOR(called("join:cafe "), 3000);
+	join_error = 0;
+	CHECK(hakios_sta_ask_power(false) == 0 && hakios_sta_ask_power(true) == 0, "off, on");
 	usleep(2600 * 1000);
-	CHECK(strcmp(calls, "join:cafe ") == 0, "nothing more: %s", calls);
+	CHECK(strcmp(calls, "join:cafe on ") == 0, "on, and nothing more: %s", calls);
 }
 
 /* the radio going away waits for a call under way, and nothing is asked of it after */
@@ -376,7 +392,10 @@ off_while_joined(void)
 	CHECK(had(HAKIOS_STA_LINK, 0), "the link gone");
 	CHECK(last_event(&status) == HAKIOS_STA_POWER && status == 0, "and then the power: %d %d", last_event(&status), status);
 	CHECK(hakios_sta_ask_power(true) == 0 && hakios_sta_powered(), "on again");
-	WAIT_FOR(called("off on "), 3000);
+	/* (the network Darwin joined is joined again as the radio comes on: 12-14) */
+	WAIT_FOR(called("off on join:home "), 3000);
+	CHECK(hakios_sta_ask_leave() == 0, "left");
+	WAIT_FOR(called("off on join:home leave "), 3000);
 	events_n = 0;
 	CHECK(hakios_sta_ask_power(false) == 0, "and off, not joined");
 	WAIT_FOR(had(HAKIOS_STA_POWER, 0), 3000);
@@ -516,7 +535,7 @@ main(int argc, char **argv)
 		{ "scan", scan }, { "too_many_heard", too_many_heard }, { "too_many_channels", too_many_channels },
 		{ "join_and_leave", join_and_leave }, { "standing_network", standing_network }, { "wrong_passphrase", wrong_passphrase },
 		{ "lost", lost }, { "lost_and_joined_again", lost_and_joined_again },
-		{ "lost_without_a_standing_network", lost_without_a_standing_network }, { "radio_goes", radio_goes }, { "off_while_joined", off_while_joined }, { "power_refused", power_refused },
+		{ "lost_without_a_standing_network", lost_without_a_standing_network }, { "failed_join_not_kept", failed_join_not_kept }, { "radio_goes", radio_goes }, { "off_while_joined", off_while_joined }, { "power_refused", power_refused },
 		{ "another_standing_network", another_standing_network }, { "goes_during_a_call", goes_during_a_call }, { "address", address },
 		{ "rejoin_survives_detach", rejoin_survives_detach }, { "standing_set_with_its_join", standing_set_with_its_join },
 	};

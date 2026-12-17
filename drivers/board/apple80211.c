@@ -511,6 +511,28 @@ get(struct apple80211req *request)
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
+	case 390: {                             /* the beacon cache (Apple80211GetBeaconCache, 0x8e8 bytes): an empty one */
+		/*
+		 * (12-14) Refused, wifid's "UI wants updated scan results" failed at once (-3902) and Settings' Wi-Fi page
+		 * asked again straight away, ~60 times a second, a core at 100% for as long as Settings ran. The radio keeps
+		 * no cache; an empty one sends wifid on to a scan of its own. The caller's first word (its version) is kept.
+		 */
+		size_t length = request->req_len < 0x8e8 ? request->req_len : 0x8e8;
+		uint8_t *cache;
+
+		if (request->req_data == USER_ADDR_NULL || length < 8) {
+			return EINVAL;
+		}
+		if ((cache = kalloc_data(length, Z_WAITOK | Z_ZERO)) == NULL) {
+			return ENOMEM;
+		}
+		error = copyin(request->req_data, cache, 4);
+		if (error == 0) {
+			error = copyout(cache, request->req_data, length);
+		}
+		kfree_data(cache, length);
+		return error;
+	}
 	default:
 		break;
 	}

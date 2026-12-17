@@ -4498,6 +4498,71 @@ int hfs_vnop_rename (struct vnop_rename_args *args) {
  * been locked.  By taking the rsrc fork vnodes up front we ensure that they 
  * cannot be recycled, and that the situation mentioned above cannot happen.
  */
+/*
+ * HakiOS: renamex_np(2) RENAME_SWAP on HFS+, which Apple's HFS+ refuses (ENOTSUP). iOS swaps names as a matter of
+ * course on its APFS data volume; here /private/var is HFS+, and PosterKit's pf_nukeDirectoryAtURL (a poster
+ * extension's temporary directory swapped into the trash) failed in every wallpaper extension: none ever stored a
+ * descriptor, and Settings > Wallpaper > Add New Wallpaper had nothing to install ("Unable to Install Wallpaper").
+ * The swap is three of HFS+'s own renames through a hidden name in the source's directory -- the source to it, the
+ * target to the source's name, the source to the target's name -- each undone if a later one fails. Not atomic: a
+ * crash in between leaves the source under the hidden name (".hfs-swap-<file id>").
+ */
+static int
+hfs_swap_step(struct vnop_renamex_args *ap, struct vnode *fdvp, struct vnode *fvp, struct componentname *fcnp,
+    struct vnode *tdvp, struct componentname *tcnp)
+{
+	struct vnop_renamex_args step = *ap;
+
+	step.a_fdvp = fdvp;
+	step.a_fvp = fvp;
+	step.a_fcnp = fcnp;
+	step.a_tdvp = tdvp;
+	step.a_tvp = NULLVP;
+	step.a_tcnp = tcnp;
+	step.a_flags = 0;
+	return hfs_vnop_renamex(&step);
+}
+
+static int
+hfs_rename_swap(struct vnop_renamex_args *ap)
+{
+	struct vnode *fdvp = ap->a_fdvp, *fvp = ap->a_fvp, *tdvp = ap->a_tdvp, *tvp = ap->a_tvp;
+	struct componentname *fcnp = ap->a_fcnp, *tcnp = ap->a_tcnp;
+	struct componentname hidden;
+	char name[32];
+	int error, undo;
+
+	if (tvp == NULLVP) {
+		return ENOENT;
+	}
+	if (fvp == tvp) {
+		return 0;
+	}
+	snprintf(name, sizeof(name), ".hfs-swap-%u", (unsigned)VTOC(fvp)->c_fileid);
+	hidden = *fcnp;
+	hidden.cn_nameptr = name;
+	hidden.cn_namelen = (int)strlen(name);
+	hidden.cn_hash = 0;
+	hidden.cn_flags &= ~CN_SECLUDE_RENAME;
+
+	if ((error = hfs_swap_step(ap, fdvp, fvp, fcnp, fdvp, &hidden)) != 0) {
+		return error;
+	}
+	if ((error = hfs_swap_step(ap, tdvp, tvp, tcnp, fdvp, fcnp)) != 0) {
+		if ((undo = hfs_swap_step(ap, fdvp, fvp, &hidden, fdvp, fcnp)) != 0) {
+			printf("hfs: rename swap: %s left as %s (%d, %d)\n", fcnp->cn_nameptr, name, error, undo);
+		}
+		return error;
+	}
+	if ((error = hfs_swap_step(ap, fdvp, fvp, &hidden, tdvp, tcnp)) != 0) {
+		if ((undo = hfs_swap_step(ap, fdvp, tvp, fcnp, tdvp, tcnp)) != 0 ||
+		    (undo = hfs_swap_step(ap, fdvp, fvp, &hidden, fdvp, fcnp)) != 0) {
+			printf("hfs: rename swap of %s and %s half undone (%d, %d)\n", fcnp->cn_nameptr, tcnp->cn_nameptr, error, undo);
+		}
+	}
+	return error;
+}
+
 int
 hfs_vnop_renamex(struct vnop_renamex_args *ap)
 {
@@ -4547,6 +4612,9 @@ hfs_vnop_renamex(struct vnop_renamex_args *ap)
 
 	hfsmp = VTOHFS(tdvp);
 	
+	if ((ap->a_flags & VFS_RENAME_FLAGS_MASK) == VFS_RENAME_SWAP) {
+		return hfs_rename_swap(ap);     /* (HakiOS: above) */
+	}
 	/* Check the flags first, so we can avoid grabbing locks if necessary */
 	if (ap->a_flags) {
 		/* These are the only flags we support for now */

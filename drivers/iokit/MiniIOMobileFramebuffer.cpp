@@ -3802,6 +3802,9 @@ publishAccelerator(IOService * provider)
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
+			/* OpenGL ES: OpenGLES.framework (libGFXShared's gfxInitializeLibrary) loads
+			 * /System/Library/Extensions/<this>.bundle/<this>; the renderer over Metal, in the shared cache */
+			accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
 			/* the first line to look for in the log of such a boot */
 			IOLog("IOAcceleratorES: metal=%u: Metal's plug-in is HakiosMetal (HakiosMetalDevice); user space may "
 			    "remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n", metal);

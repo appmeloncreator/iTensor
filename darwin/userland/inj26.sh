@@ -76,6 +76,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc -o "$O/lib
 # the tweak loader of the package manager's prefix (components/tweaks/inject_tweaks.c, as on 16.5): SpringBoard's library
 # opens it when there is a /var/jb (inject_sb.c, load_tweaks), and etc/inject.conf names it for Settings
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-tweaks.dylib" "$RN/../components/tweaks/inject_tweaks.c"
+# what TrollStore's helper and Filza register applications with, which iOS 27 refuses, handed to this port's uicache
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-register.dylib -framework Foundation -lobjc -o "$O/libhakios-register.dylib" "$RN/../components/tweaks/manager/inject_register.m"
 # ... and a tweak to check that path with (components/tweaks/tweak_test.c: Settings, hooked through ElleKit)
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dylib -lobjc -o "$O/hakios-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"

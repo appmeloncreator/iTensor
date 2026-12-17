@@ -59,6 +59,9 @@ hakios_tl(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	loader_log_line(line);
+	if (strncmp(line, "errtrace", 8) == 0) {
+		printf("%s", line);     /* (and where hkshot log reads it, while the phone runs: kern.hakios.errtrace) */
+	}
 }
 
 static bool

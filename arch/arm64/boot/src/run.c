@@ -1,4 +1,5 @@
 /* Part of the loader (included by loader.c, not compiled alone): the kernel loaded, given its device tree and boot arguments, and run. */
+static char uboot_di[64];       /* (12-14) U-Boot's di=... (zpufs devinfo), filled in by loader.c */
 /* The UART's node, by which /defaults names it as the console's ("serial-device"): any number no other node has */
 #define UART_PHANDLE    0x75617274u
 /*
@@ -360,6 +361,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
+	if (uboot_di[0] != 0) {
+		/* (12-14) what U-Boot read of devinfo, the boot slots' record (loader.c) */
+		for (const char *c = "uboot_di="; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		for (const char *c = uboot_di; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}

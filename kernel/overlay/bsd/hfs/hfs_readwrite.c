@@ -1711,6 +1711,16 @@ hfs_vnop_ioctl( struct vnop_ioctl_args /* {
 
 	switch (ap->a_command) {
 
+	/*
+	 * HakiOS: APFS's "mark purgeable" (APFSIOC_MARK_PURGEABLE, _IOWR('J', 68, uint64_t)). PosterBoard asks it of
+	 * every directory and file of its wallpaper store and fails the store without it ("bailing update ... cannot
+	 * create a descriptorStoreCoordinator", errno -1): no wallpaper could be added. Purgeable files are what APFS
+	 * may delete when space runs short; HFS+ deletes nothing on its own, so the mark is taken and nothing more is
+	 * done (as fs/ramfs and fs/apfs do).
+	 */
+	case _IOWR('J', 68, uint64_t):
+		return 0;
+
 	case HFSIOC_GETPATH:
 	{
 		struct vnode *file_vp;

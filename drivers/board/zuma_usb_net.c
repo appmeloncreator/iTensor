@@ -50,6 +50,9 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 
 /* the buffers are mapped cached (a device mapping faults on memcpy's unaligned accesses): cleaned and invalidated */
 #define zu_sync(off, len)       FlushPoC_DcacheRegion((vm_offset_t)(zu.dma + (off)), (len))
+static void zl_clean(void);             /* zuma_log.c */
+static void zl_init(void);
+void hakios_crumb(uint32_t what, uint32_t a, uint32_t b);
 void hakios_zuma_usb_net_init(void);
 void hakios_zuma_battery_init(void);
 extern void (*hakios_halt_restart_hook)(boolean_t reboot);
@@ -1319,6 +1322,7 @@ hakios_zuma_usb_net_init(void)
 	thread_t thread;
 	int i;
 
+	zl_init();      /* the last boot's log put aside, this one's kept (zuma_log.c) */
 	{
 		/* the governor and its heat guard, whatever happens to the USB network below */
 		thread_t gov_boot;
@@ -1425,9 +1429,11 @@ zu_smc(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 extern void hakios_var_save_on_return(void);   /* drivers/board/ufs.c */
 
 /* 1: the bootloader, 2: a normal start, 3: power off (a normal start if the firmware will not). Returns only if all refused. */
+
 static void
 zu_power(int value)
 {
+	zl_clean();
 	if (value == 3) {
 		/*
 		 * PS_HOLD low (PMU + 0x3e9c bit 8, the vendor DT's ps_hold_control_offset; upstream gs101's poweroff is the same
@@ -1436,7 +1442,13 @@ zu_power(int value)
 		 */
 		uint64_t hold = zu_smc(ZU_SMC_PMU_SEC_REG, ZU_PMU_PS_HOLD, 0, 0);
 
-		printf("reboot: power off: PS_HOLD %#llx -> low\n", hold);
+		/*
+		 * (12-14) The reboot command cleared first: one left at 0xfc (from `hkreboot fastboot`) stays in the PMU, and the
+		 * next power-on -- the power key, or a charger -- went to fastboot instead of iOS.
+		 */
+		zu_smc(ZU_SMC_PMU_SEC_REG, ZU_PMU_REBOOT_CMD, 1, 0);
+		printf("reboot: power off: reboot command %#llx, PS_HOLD %#llx -> low\n",
+		    zu_smc(ZU_SMC_PMU_SEC_REG, ZU_PMU_REBOOT_CMD, 0, 0), hold);
 		delay(200000);
 		zu_smc(ZU_SMC_PMU_SEC_REG, ZU_PMU_PS_HOLD, 1, hold & ~0x100ULL);
 		delay(3000000);
@@ -1605,10 +1617,18 @@ static LCK_MTX_DECLARE(zu_dvfs_lock, &zu_dvfs_grp);
 static int
 zu_dvfs_xfer(uint32_t cmd[4])
 {
+	const uint32_t domain = cmd[0]; /* the answer overwrites the words */
+	const bool ask = cmd[2] == 0;
 	int r;
 
 	lck_mtx_lock(&zu_dvfs_lock);
+	if (ask) {
+		hakios_crumb('clk>', cmd[0], cmd[1]);
+	}
 	r = akita_acpm_xfer(ZU_DVFS_CHANNEL, cmd);
+	if (ask) {
+		hakios_crumb('clk<', domain, (uint32_t)r);
+	}
 	lck_mtx_unlock(&zu_dvfs_lock);
 	return r;
 }
@@ -1735,6 +1755,9 @@ hakios_zuma_touch_boost(void)
 	}
 	nanoseconds_to_absolutetime((uint64_t)zu_boost_ms * NSEC_PER_MSEC, &hold);
 	waking = now >= zu_boost_until;
+	if (waking) {
+		hakios_crumb('tuch', 0, 0);
+	}
 	zu_boost_until = now + hold;
 	if (waking) {
 		(void)thread_wakeup_prim((event_t)&zu_boost_event, FALSE, THREAD_AWAKENED);
@@ -1752,6 +1775,42 @@ zu_gov_set(unsigned cl, unsigned level)
 		(void)zu_dvfs_xfer(cmd);
 	}
 }
+
+/*
+ * The memory clock (domain 0), for the governor and the touch boost; 0: leave it.
+ * kern.hakios.boost_order: 1, a touch boost out of idle raises the memory clock first and then the clusters a row at a
+ * time; 0, the clusters straight to the boost's row with the memory still at its idle clock, as it was until 2026-12-15:
+ * the phone froze within 130 ms of a finger coming down on an idle screen. kern.hakios.boost_test=1 boosts as a finger does.
+ */
+static uint32_t zu_mif_now;
+static int zu_boost_order = 1;
+
+static void
+zu_mif_set(uint32_t khz)
+{
+	uint32_t cmd[4] = { 0, khz, 0, 0 };
+
+	if (khz != 0 && khz != zu_mif_now && zu_dvfs_xfer(cmd) == 0) {
+		zu_mif_now = khz;
+	}
+}
+
+static int
+zu_boost_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = 0, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		hakios_zuma_touch_boost();
+	}
+	return error;
+}
+
+SYSCTL_INT(_kern_hakios, OID_AUTO, boost_order, CTLFLAG_RW | CTLFLAG_LOCKED, &zu_boost_order, 0,
+    "1: a touch boost raises the memory clock first, then the CPUs a step at a time");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, boost_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, zu_boost_test_sysctl, "I",
+    "write: boost the clocks as a touch does");
 
 /*
  * The temperatures ACPM's TMU service keeps (the device tree's acpm_tmu node: channel 9). A request is four words: word 0 ACPM's own
@@ -1778,7 +1837,82 @@ zu_tmu_read(unsigned zone)
 }
 
 extern int hakios_battery_temperature(void);
-static uint32_t zu_gpu_khz_top = 900000, zu_gpu_khz_now;
+static uint32_t zu_gpu_khz_top = 900000, zu_gpu_khz_now, zu_gpu_khz_cap = 900000;
+
+/*
+ * The GPU's clock by its load (12-14). It sat at its top, 900 MHz, whenever the phone was cool, idle or not: the chips at
+ * 51-55 C on a still home screen, the battery at 46-51 C and charging held back for the heat. Its busy time
+ * (akita_mali_busy_abs: work submitted and not yet seen done, which can only overstate) is read every 100 ms: 60 % or
+ * more, or a touch's boost, the top at once; 30 % or more, one row up; under 15 % for a second, one row down. The heat's
+ * cap (zu_thermal_step) bounds it. Boot-arg gpu_gov=0: held at the top as before.
+ */
+uint64_t akita_mali_busy_abs(void);
+uint64_t hakios_cpufreq_hint_at(void);
+static const uint32_t zu_gpu_rows[4] = { 300000, 500000, 700000, 900000 };
+static unsigned zu_gpu_row = 3, zu_gpu_quiet;
+
+static int zu_gpu_gov_on = -1;          /* kern.hakios.gpu_gov: 1 by the load, 0 held at the top (boot-arg gpu_gov) */
+static unsigned zu_gpu_pct;             /* the GPU's busy share over the last 100 ms (kern.hakios.gpu_busy) */
+SYSCTL_INT(_kern_hakios, OID_AUTO, gpu_gov, CTLFLAG_RW | CTLFLAG_LOCKED, &zu_gpu_gov_on, 0,
+    "the GPU's clock: 1 by its load, 0 at the top");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &zu_gpu_pct, 0,
+    "the GPU's busy share over the last 100 ms, percent");
+
+static void
+zu_gpu_gov(bool sample, bool boosted)
+{
+#define on zu_gpu_gov_on
+	static uint64_t busy_then, at_then;
+	uint32_t want;
+
+	if (on < 0) {
+		int v = 1;
+
+		PE_parse_boot_argn("gpu_gov", &v, sizeof(v));
+		on = v != 0;
+	}
+	if (zu_gpu_khz_top == 0) {
+		return;
+	}
+	if (on && sample) {
+		uint64_t busy = akita_mali_busy_abs(), at = mach_absolute_time();
+		unsigned pct = at > at_then && at_then != 0 ? (unsigned)(100 * (busy - busy_then) / (at - at_then)) : 100;
+
+		busy_then = busy;
+		at_then = at;
+		zu_gpu_pct = pct;
+		/*
+		 * (12-14: the busy time read 0 % through swipes -- the queues are fed from user space, past the kernel's count --
+		 * and the GPU held at 300 MHz gave 29-57 frames a second where 900 gave 52-121.) The interface's movement decides:
+		 * a frame shown or a touch in the last 300 ms, the top at once; none for a second, one row down.
+		 */
+		uint64_t hint = hakios_cpufreq_hint_at(), span;
+
+		nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &span);
+		if (boosted || pct >= 60 || (hint != 0 && at - hint < span)) {
+			zu_gpu_quiet = 0;
+			zu_gpu_row = 3;
+		} else if (++zu_gpu_quiet >= 10) {
+			zu_gpu_quiet = 0;
+			zu_gpu_row = zu_gpu_row > 0 ? zu_gpu_row - 1 : 0;
+		}
+	}
+	want = on ? (zu_gpu_row == 3 ? zu_gpu_khz_top : zu_gpu_rows[zu_gpu_row]) : zu_gpu_khz_top;
+	if (want > zu_gpu_khz_top) {
+		want = zu_gpu_khz_top;
+	}
+	if (zu_gpu_khz_cap != 0 && want > zu_gpu_khz_cap) {
+		want = zu_gpu_khz_cap;
+	}
+	if (want != zu_gpu_khz_now) {
+		uint32_t cmd[4] = { 8, want, 0, 0 };
+
+		if (zu_dvfs_xfer(cmd) == 0) {
+			zu_gpu_khz_now = want;
+		}
+	}
+#undef on
+}
 static unsigned zu_th_stage, zu_th_cool, zu_th_crit, zu_th_up;
 static int zu_th_batt;
 
@@ -1824,7 +1958,12 @@ zu_thermal_step(void)
 		zu_th_stage = want;
 		zu_th_cool = 0;
 		printf("thermal: %u C at the hottest zone, battery %d C: stage %u (hotter)\n", hottest, batt, zu_th_stage);
-	} else if (zu_th_stage > 0 && hottest < 70 && batt < 46) {
+	} else if (zu_th_stage > 0 && hottest < (zu_th_stage == 3 ? 83u : zu_th_stage == 2 ? 77u : 70u) &&
+	    batt < (zu_th_stage == 3 ? 48 : zu_th_stage == 2 ? 47 : 46)) {
+		/*
+		 * (12-14) a stage lets go a little under where it begins (2 C of the battery, 5-6 C of the chip), one stage at a
+		 * time: all of them waiting for a battery under 46 C held stage 3 (600 MHz) at 46 C, the phone idle and slow.
+		 */
 		if (++zu_th_cool >= 5) {
 			zu_th_cool = 0;
 			zu_th_stage--;
@@ -1838,15 +1977,10 @@ zu_thermal_step(void)
 	zu_gov_boost_row = zu_th_stage > 0 ? cap : ZU_GOV_LEVELS - 1;
 	{
 		static const uint32_t gpu_khz[4] = { 0, 700000, 500000, 300000 };
-		uint32_t g = zu_th_stage == 0 ? zu_gpu_khz_top : gpu_khz[zu_th_stage];
 
-		if (zu_gpu_khz_top != 0 && g != 0 && g != zu_gpu_khz_now) {
-			uint32_t cmd[4] = { 8, g, 0, 0 };
-
-			if (zu_dvfs_xfer(cmd) == 0) {
-				zu_gpu_khz_now = g;
-			}
-		}
+		/* the most the GPU may run at for the heat; the GPU's governor (zu_gpu_gov) picks within it */
+		zu_gpu_khz_cap = zu_th_stage == 0 ? zu_gpu_khz_top : gpu_khz[zu_th_stage];
+		zu_gpu_gov(false, false);
 	}
 	if (hottest >= 100 || batt >= 52) {
 		if (++zu_th_crit >= 5) {
@@ -1877,6 +2011,17 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		(void)thread_block(THREAD_CONTINUE_NULL);
 		boosted = mach_absolute_time() < zu_boost_until;
 		if (!boosted_before && boosted) {
+			if (zu_boost_order != 0) {
+				zu_mif_set(zu_th_stage >= 2 ? 0 : zu_th_stage == 1 ? 1352000 : 2028000);
+				for (unsigned row = 1; row <= zu_gov_boost_row && row < ZU_GOV_LEVELS; row++) {
+					for (unsigned cl = 1; cl < 3; cl++) {
+						if (zu_gov_level[cl] < row || zu_gov_level[cl] >= ZU_GOV_LEVELS) {
+							zu_gov_set(cl, row);
+							delay(100);
+						}
+					}
+				}
+			}
 			for (unsigned cl = 1; cl < 3; cl++) {
 				zu_gov_quiet[cl] = 0;
 				zu_gov_set(cl, zu_gov_boost_row);
@@ -1885,6 +2030,7 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		if (tick++ % 10 == 0) {
 			zu_thermal_step();      /* (once a second, or a little more often while touched) */
 		}
+		zu_gpu_gov(true, boosted);
 		now = mach_absolute_time();
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 			const unsigned core = (topology->cpus[i].phys_id >> 8) & 0xff, cl = core <= 3 ? 0 : core <= 6 ? 1 : 2;
@@ -1938,7 +2084,7 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		 * under 15 % for 2 s: mif_idle_khz (boot-arg, default 845000; 0 leaves the memory clock alone).
 		 */
 		{
-			static uint32_t mif_idle = 1, mif_now;
+			static uint32_t mif_idle = 1;
 			static unsigned mif_quiet;
 			const bool busy = boosted || busiest[0] >= 30 || busiest[1] >= 30 || busiest[2] >= 30;
 			const bool quiet = busiest[0] < 15 && busiest[1] < 15 && busiest[2] < 15;
@@ -1958,13 +2104,7 @@ zu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 				} else if (!quiet) {
 					mif_quiet = 0;
 				}
-				if (want != 0 && want != mif_now) {
-					uint32_t cmd[4] = { 0, want, 0, 0 };
-
-					if (zu_dvfs_xfer(cmd) == 0) {
-						mif_now = want;
-					}
-				}
+				zu_mif_set(want);
 			}
 		}
 	}
@@ -2007,6 +2147,7 @@ zu_gov_start(void)
 			(void) PE_parse_boot_argn("d8_khz", &d8, sizeof(d8));
 			zu_gpu_khz_top = d8;
 			zu_gpu_khz_now = d8;
+			zu_gpu_khz_cap = d8;
 			if (d8 != 0) {
 				uint32_t cmd[4] = { 8, d8, 0, 0 };
 				int r = zu_dvfs_xfer(cmd);
@@ -3033,8 +3174,13 @@ zc_policy(int32_t temp_hundredths)
 		adv = 0;
 	}
 	ilim = adv == 3 ? 0x77 : adv == 2 ? 0x3b : 0x13;
-	/* 2 A between 10 and 40 C; above, 0.5 A and from 43 C 0.1 A (heat, 12-13); below 10 C the bootloader's 1.45 A */
-	cc = temp_hundredths > 4300 ? 0x02 : temp_hundredths > 4000 ? 0x0a : temp_hundredths >= 1000 ? 0x28 : 0x1d;
+	/*
+	 * 2 A between 10 and 40 C, 1 A to 43 C, 0.5 A to 45 C, then 0.1 A (heat: the cell's warm range, charged slower, not
+	 * stopped -- 12-14: 0.1 A from 43 C, with the phone itself drawing 0.5-1 A, was a battery emptying on the charger: a
+	 * battery at 43-46 C is where it sits in use); below 10 C the bootloader's 1.45 A
+	 */
+	cc = temp_hundredths > 4500 ? 0x02 : temp_hundredths > 4300 ? 0x0a : temp_hundredths > 4000 ? 0x14 :
+	    temp_hundredths >= 1000 ? 0x28 : 0x1d;
 	(void)zc_read(0xc5, &now_ilim);
 	(void)zc_read(0xbe, &now_cc);
 	if (enabled && adv != 0) {
@@ -3053,6 +3199,26 @@ zc_policy(int32_t temp_hundredths)
 	snprintf(zc_state, sizeof(zc_state), "CC_STATUS %#x POWER_STATUS %#x: %s, VBUS %s; input limit %#x, charge current %#x%s",
 	    st[0], st[1], adv == 3 ? "3.0 A source" : adv == 2 ? "1.5 A source" : adv == 1 ? "default USB source" : "no source",
 	    (st[1] & 4) ? "on" : "off", ilim, cc, enabled ? "" : " (zcharge=0: not applied)");
+	/*
+	 * A cable swapped between two looks (12-14: from a wall charger to the PC in under 10 s) leaves VBUS on at both, and the
+	 * PC saw no device until a reboot. The port controller latches a change of its power status (TCPCI ALERT 0x10, bit 1,
+	 * cleared by writing it): a change with VBUS on now is the cable back, however briefly it was out.
+	 */
+	{
+		uint8_t alert[2] = {};
+		bool changed = false;
+
+		lck_mtx_lock(&zb_lock);
+		if (zb_readn(ZC_TCPC, 0x10, alert, 2) == 0 && (alert[0] & 0x02)) {
+			changed = true;
+			(void)zb_write8(ZC_TCPC, 0x10, 0x02);
+		}
+		lck_mtx_unlock(&zb_lock);
+		if (changed && zc_vbus_last == 1 && (st[1] & 4)) {
+			printf("zcharge: the cable was out and back between two looks: USB started again\n");
+			zu_replug = 1;
+		}
+	}
 	if (zc_vbus_last == 0 && (st[1] & 4)) {
 		zu_replug = 1;     /* the cable back: zu_thread starts the USB side again */
 	}
@@ -3171,3 +3337,5 @@ hakios_zuma_battery_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+#include "zuma_log.c"

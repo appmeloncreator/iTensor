@@ -138,6 +138,21 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 		text[n] = 0;
 		print("uboot: %s\n", n ? text : "(said nothing)");
+		/* (12-14) its "di=..." (zpufs devinfo: the boot slots' record) for the kernel, as uboot_di= */
+		for (uint32_t i = 0; i + 3 <= n; i++) {
+			if ((i == 0 || text[i - 1] == ' ') && text[i] == 'd' && text[i + 1] == 'i' && text[i + 2] == '=') {
+				uint32_t k = 0;
+
+				for (i += 3; i < n && text[i] != ' ' && k < sizeof(uboot_di) - 1; i++) {
+					char ch = text[i];
+
+					uboot_di[k++] = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+					    ch == '@' || ch == ':' || ch == '.' ? ch : '_';
+				}
+				uboot_di[k] = 0;
+				break;
+			}
+		}
 	}
 
 	install_exception_hook();

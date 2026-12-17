@@ -41,13 +41,16 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -405,15 +408,71 @@ load_the_tweaks(void)
 	}
 }
 
+/*
+ * Settings, on 27.2: its Spotlight "Indexing in Progress" row asks com.apple.spotlightknowledged how far the index is
+ * (SpotlightKnowledge, PipelineCompleteness.currentStatus) and, when there is no answer, asks again at once: some 400
+ * times a second for as long as Settings is open, a whole processor. There is never an answer here: the service is that
+ * of com.apple.spotlightknowledged.updater, which is left off (it takes 88% of a processor by itself). So the questions
+ * are held back to one every INDEXING_STATUS_EVERY seconds; the first goes out at once, and an answer, should there be a
+ * service, is Apple's own. The caller is a worker thread that waits for the reply anyway (a dispatch group), never the
+ * main one, and everything else sent through CSXPCConnection passes untouched.
+ */
+#define INDEXING_STATUS_EVERY 30
+
+static void (*indexing_status_send)(id, SEL, id, id);
+
+static void
+indexing_status_paced(id connection, SEL selector, id message, id completion)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static time_t next;
+	CFStringRef service = ((CFStringRef (*)(id, SEL))objc_msgSend)(connection, sel_registerName("serviceName"));
+
+	if (pthread_main_np() == 0 && service != NULL && CFEqual(service, CFSTR("com.apple.spotlightknowledged"))) {
+		time_t now = time(NULL), wait;
+
+		pthread_mutex_lock(&lock);
+		wait = next > now ? next - now : 0;
+		if (wait > INDEXING_STATUS_EVERY) {
+			wait = INDEXING_STATUS_EVERY;           /* (the clock was set back) */
+		}
+		next = now + wait + INDEXING_STATUS_EVERY;
+		pthread_mutex_unlock(&lock);
+		if (wait > 0) {
+			sleep((unsigned)wait);
+		}
+	}
+	indexing_status_send(connection, selector, message, completion);
+}
+
+static void
+pace_indexing_status(void)
+{
+	Class connection = objc_getClass("CSXPCConnection");
+	Method send = connection != NULL ?
+	    class_getInstanceMethod(connection, sel_registerName("sendMessageAsync:completion:")) : NULL;
+
+	if (send == NULL || class_getInstanceMethod(connection, sel_registerName("serviceName")) == NULL) {
+		say("hakios: Settings: no CSXPCConnection to pace: its indexing row may take a whole processor\n");
+		return;
+	}
+	indexing_status_send = (void (*)(id, SEL, id, id))method_getImplementation(send);
+	method_setImplementation(send, (IMP)indexing_status_paced);
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
 {
 	static bool done;
+	const char *name = executable_name();
 
 	if (done) {
 		return;
 	}
 	done = true;
+	if (name != NULL && strcmp(name, "Preferences") == 0) {
+		pace_indexing_status();
+	}
 	load_the_tweaks();
 }

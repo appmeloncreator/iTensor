@@ -625,9 +625,42 @@ watchdogs_off_later(void *context)
 	render_timeouts_longer();
 }
 
+/*
+ * 12-14: Settings > Wallpaper > Add New Wallpaper closed at once -- PosterBoard aborted. A widget snapshot of the Lock
+ * Screen is checked for content (-[PBFComplicationSnapshotter _main_kickoffHostViewController:attempt:] ->
+ * -[UIImage(PosterUIFoundation) pui_imageHasNoContent] -> pui_averageColorForRect: -> CIAreaAverage); CoreImage hands
+ * MetalPerformanceShaders no source texture here, and MPS's "[%@ apply...] source may not be nil" is a fatal
+ * MTLReportFailure. The snapshot is taken as drawn (never "no content": Apple's code would try a blank one again), and
+ * Metal's error mode is nslog (MTL_ERROR_MODE, read from the environment), so a check of that kind is said in the log
+ * instead of ending the process.
+ */
+static bool
+snapshot_has_content(id self, SEL selector)
+{
+	(void)self;
+	(void)selector;
+	return false;
+}
+
+static void
+snapshots_measured_without_gpu(void)
+{
+	Class image = objc_getClass("UIImage");
+	Method m = image != Nil ? class_getInstanceMethod(image, sel_registerName("pui_imageHasNoContent")) : NULL;
+
+	setenv("MTL_ERROR_MODE", "nslog", 0);
+	if (m == NULL) {
+		say("hakios: PosterBoard: -[UIImage pui_imageHasNoContent] not found: snapshots measured as Apple's code does\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)snapshot_has_content);
+	say("hakios: PosterBoard: widget snapshots taken as drawn (no GPU average: MPS aborted the gallery)\n");
+}
+
 __attribute__((constructor)) static void
 poster_init(void)
 {
+	snapshots_measured_without_gpu();
 	if (software_metal()) {
 		watchdogs_off();
 		snapshot_timeouts_longer();

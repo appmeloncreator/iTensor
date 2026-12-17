@@ -392,6 +392,15 @@ apfs_vnop_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
 	VATTR_RETURN(vap, va_type, vnode_vtype(vp));
+	/*
+	 * (12-14) a directory's entry count (getattrlist's ATTR_DIR_ENTRYCOUNT) and its own link count
+	 * (ATTR_DIR_LINKCOUNT), as Apple's APFS and our HFS+ give them: without the count DesktopServices
+	 * could not make its node for "/" (+[FINode fiNodeFromURL:] nil) and Files crashed on Browse.
+	 */
+	if (vnode_isdir(vp)) {
+		VATTR_RETURN(vap, va_nchildren, (uint32_t)(ino.nchildren > 0 ? ino.nchildren : 0));
+		VATTR_RETURN(vap, va_dirlinkcount, 1);
+	}
 
 	/* the times are nanoseconds since the Unix epoch */
 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
@@ -1237,6 +1246,11 @@ apfs_vnop_pathconf(struct vnop_pathconf_args *ap)
 		return 0;
 	case _PC_XATTR_SIZE_BITS:
 		*ap->a_retval = 32;
+		return 0;
+	case _PC_FILESIZEBITS:
+		/* (CoreFoundation's MountInfoPrepare asks it of every volume for its identifier: with EINVAL here
+		 * DesktopServices' TFSVolumeInfo::AddVolume of / failed, and Files' Browse crashed on a nil boot node) */
+		*ap->a_retval = 64;
 		return 0;
 	default:
 		return EINVAL;

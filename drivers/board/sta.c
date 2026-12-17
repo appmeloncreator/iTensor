@@ -229,6 +229,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			uint8_t tried[sizeof(join.ssid)];
 			uint8_t tried_length = join.ssid_length;
 			bool tried_standing;
+			struct hakios_sta_join joined = join;  /* (kept: Darwin's network, once joined, becomes the standing one) */
 
 			memcpy(tried, join.ssid, sizeof(tried));
 			error = ops->join(&join);
@@ -252,6 +253,15 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			/* (compared now, after the join: whoever asked for the standing one names it so once the join is asked) */
 			tried_standing = standing.ssid_length != 0 && standing.ssid_length == tried_length &&
 			    memcmp(standing.ssid, tried, tried_length) == 0;
+			/*
+			 * A network Darwin joined is the one joined again when the radio comes back on (Settings' switch) or is lost:
+			 * wifid here rejoins nothing by itself, so after the switch was turned off and on the radio stayed on and joined
+			 * to nothing (12-14). Kept until Darwin asks for another network; not kept past a restart.
+			 */
+			if (error == 0 && join_by_darwin && joined.ssid_length != 0 && !asked_join && !asked_leave) {
+				standing = joined;
+			}
+			bzero(&joined, sizeof(joined));
 			if (error == 0) {
 				rejoin_tries = 0;
 			} else if (do_rejoin || tried_standing) {

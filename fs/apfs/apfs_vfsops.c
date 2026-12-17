@@ -1459,6 +1459,24 @@ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_INT_EXTENDED_ATTR;
 		VFSATTR_SET_SUPPORTED(fsap, f_capabilities);
 	}
+	/*
+	 * (12-15) which attributes getattrlist can give, as the read-write path and Apple's APFS say. Without
+	 * this the kernel's default left out the access, creation and added times; CoreServicesInternal trims
+	 * its whole getattrlist mask (0x501f9e0d -> 0x401f8c0d) by what the boot volume supports, then never
+	 * has ATTR_CMN_ACCTIME, so parseAttributeBuffer never marks a file's attributes complete, every bulk
+	 * property (IsDirectory...) is false, DesktopServices' AddVolume("/") fails with -43 and Files crashes.
+	 */
+	if (VFSATTR_IS_ACTIVE(fsap, f_attributes)) {
+		vol_attributes_attr_t *attr = &fsap->f_attributes;
+
+		attr->validattr.commonattr = ATTR_CMN_VALIDMASK;
+		attr->validattr.volattr = ATTR_VOL_VALIDMASK;
+		attr->validattr.dirattr = ATTR_DIR_VALIDMASK;
+		attr->validattr.fileattr = ATTR_FILE_VALIDMASK;
+		attr->validattr.forkattr = 0;
+		attr->nativeattr = attr->validattr;
+		VFSATTR_SET_SUPPORTED(fsap, f_attributes);
+	}
 	if (VFSATTR_IS_ACTIVE(fsap, f_vol_name)) {
 		strlcpy(fsap->f_vol_name, am->am_vol.name, MAXPATHLEN);
 		VFSATTR_SET_SUPPORTED(fsap, f_vol_name);

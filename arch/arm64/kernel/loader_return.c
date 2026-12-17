@@ -587,11 +587,17 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+/* A board without a loader to go back to: the panic's text kept and the phone restarted (drivers/board/zuma_log.c). Does not return. */
+void (*hakios_panic_restart_hook)(void);
+
 void
 loader_return(void)
 {
 	static bool quiescing;
 
+	if (hakios_panic_restart_hook != NULL) {
+		hakios_panic_restart_hook();
+	}
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
 	/*

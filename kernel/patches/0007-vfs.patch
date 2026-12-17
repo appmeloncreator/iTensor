@@ -249,10 +249,10 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 +{
 +	extern void loader_log_line(const char *line);
 +	const char *name, *vname;
-+	char line[300];
++	char line[400];
 +
 +	/* what failed and what asked for a path; the rest would only fill the lines */
-+	if (error == 0 && !(alp->commonattr & ATTR_CMN_FULLPATH) &&
++	if (error == 0 && !({ static int all = -1; char v_[4]; if (all < 0) all = PE_parse_boot_arg_str("trace_attr_all", v_, sizeof(v_)); all; }) && !(alp->commonattr & ATTR_CMN_FULLPATH) &&
 +	    !(alp->forkattr & (ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_NOFIRMLINKPATH))) {
 +		return;
 +	}
@@ -260,11 +260,11 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 +		return;
 +	}
 +	vname = vp != NULL && vp->v_name != NULL ? vp->v_name : "-";
-+	snprintf(line, sizeof(line), "hakios: attr %s[%d] %s cmn %#x fork %#x opt %#llx -> %d got cmn %#x fork %#x path [%s]\n",
-+	    name, proc_selfpid(), vname, alp->commonattr, alp->forkattr, options, error,
-+	    error == 0 && abp != NULL ? abp->actual.commonattr : 0, error == 0 && abp != NULL ? abp->actual.forkattr : 0,
++	snprintf(line, sizeof(line), "hakios: attr %s[%d] %s cmn %#x vol %#x dir %#x file %#x fork %#x opt %#llx -> %d got cmn %#x vol %#x dir %#x file %#x fork %#x path [%s]\n",
++	    name, proc_selfpid(), vname, alp->commonattr, alp->volattr, alp->dirattr, alp->fileattr, alp->forkattr, options, error,
++	    error == 0 && abp != NULL ? abp->actual.commonattr : 0, error == 0 && abp != NULL ? abp->actual.volattr : 0, error == 0 && abp != NULL ? abp->actual.dirattr : 0, error == 0 && abp != NULL ? abp->actual.fileattr : 0, error == 0 && abp != NULL ? abp->actual.forkattr : 0,
 +	    fullpath != NULL ? fullpath : "-");
-+	loader_log_line(line);
++	loader_log_line(line); printf("%s", line);
 +}
 +
  static errno_t
@@ -533,7 +533,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +		extern const char *attr_trace_wanted(void);
 +		extern void loader_log_line(const char *line);
 +		const char *name = attr_trace_wanted();
-+		char line[300];
++		char line[400];
 +
 +		if (name != NULL) {
 +			snprintf(line, sizeof(line), "hakios: fsgetpath %s[%d] fsid %#x obj %#llx opt %#x -> %d [%s]\n",

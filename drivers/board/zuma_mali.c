@@ -2461,6 +2461,7 @@ mali_ack_events(unsigned int g)
 static void mmu_faults(void);
 static void tiler_oom(void);
 uint64_t akita_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size);
+extern void hakios_crumb(uint32_t what, uint32_t a, uint32_t b);       /* zuma_log.c */
 uint64_t
 akita_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 {
@@ -2556,8 +2557,10 @@ akita_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 	from_gpu(glb_out, 64);
 	glb_in[GLB_DB_REQ / 4] = (glb_in[GLB_DB_REQ / 4] & ~(1u << s)) | ((glb_out[GLB_DB_ACK / 4] ^ (1u << s)) & (1u << s));
 	to_gpu(glb_in, 64);
+	hakios_crumb('gpu>', s, q);
 	ring_doorbell(0);
 	ring_doorbell(1 + s);
+	hakios_crumb('gpu<', s, q);
 	return mq->submitted;
 }
 

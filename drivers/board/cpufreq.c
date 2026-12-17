@@ -584,6 +584,15 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* When the interface last moved (a touch sample, a frame shown): mach absolute time, 0 never. For the GPU's clock
+ * (zuma_usb_net.c zu_gpu_gov): the GPU's own busy time is not seen by the kernel, its queues fed from user space. */
+uint64_t hakios_cpufreq_hint_at(void);
+uint64_t
+hakios_cpufreq_hint_at(void)
+{
+	return os_atomic_load(&gov_hint_at, relaxed);
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)

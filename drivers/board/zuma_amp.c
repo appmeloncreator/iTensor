@@ -562,10 +562,10 @@ amp_setup(int chip)
 	amp_update(chip, L41_GPIO_PAD_CONTROL, L41_GPIO2_CTRL_MASK, L41_GPIO2_INT_PUSH_PULL_LOW << L41_GPIO2_CTRL_SHIFT);
 	amp_write(chip, L41_IRQ1_MASK1, L41_INT1_MASK_DEFAULT);
 
-	/* cs35l41_boost_config: 1000 nH -> LBST 0; 4 uF -> range 0; 3500 mA -> ((3500 - 1600) / 50) + 0x10 */
+	/* cs35l41_boost_config: 1000 nH -> LBST 0; 4 uF -> range 0; 2500 mA (mixer_paths.xml's adapted-speaker) -> ((2500 - 1600) / 50) + 0x10 */
 	amp_update(chip, L41_BSTCVRT_COEFF, L41_BST_K1_MASK | L41_BST_K2_MASK, (0x24u << L41_BST_K1_SHIFT) | (0x24u << L41_BST_K2_SHIFT));
 	amp_update(chip, L41_BSTCVRT_SLOPE_LBST, L41_BST_SLOPE_MASK | L41_BST_LBST_VAL_MASK, 0x75u << L41_BST_SLOPE_SHIFT);
-	amp_update(chip, L41_BSTCVRT_PEAK_CUR, L41_BST_IPK_MASK, ((3500u - 1600u) / 50u + 0x10u) << L41_BST_IPK_SHIFT);
+	amp_update(chip, L41_BSTCVRT_PEAK_CUR, L41_BST_IPK_MASK, ((2500u - 1600u) / 50u + 0x10u) << L41_BST_IPK_SHIFT);
 	amp_update(chip, L41_PWR_CTRL2, L41_BST_EN_MASK, L41_BST_EN_DEFAULT << L41_BST_EN_SHIFT);
 	amp_update(chip, L41_SP_HIZ_CTRL, L41_ASP_DOUT_HIZ_MASK, 3);   /* cirrus,asp-sdout-hiz = <3> */
 
@@ -629,14 +629,8 @@ amp_setup(int chip)
 	amp_update(chip, L41_PWR_CTRL3, L41_CLASSH_EN_MASK, L41_CLASSH_EN_MASK);
 	amp_update(chip, L41_AMP_DIG_VOL_CTRL, L41_AMP_VOL_PCM_MASK, 0);
 	{
-		/* the analog gain: the least (0: 0.5 dB) unless amp_gain=N (0-20, 0.5 dB + N dB; Android's mixer: 17) */
-		uint32_t gain = 0;
-
-		PE_parse_boot_argn("amp_gain", &gain, sizeof(gain));
-		if (gain > 20) {
-			gain = 0;
-		}
-		amp_update(chip, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, gain << L41_AMP_GAIN_PCM_SHIFT);
+		/* the analog gain: the least (0: 0.5 dB); amp_gain=N (0-17, 0.5 dB + N dB) at each power-up (amp_set_gain) */
+		amp_update(chip, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, 0);
 	}
 
 	uint32_t fmt = 0, slots = 0, pll = 0, pwr2 = 0, src = 0;
@@ -1078,6 +1072,29 @@ amp_say_status(int chip, const char *when)
 	    (st[2] & L41_PLL_LOCK) ? " PLL locked" : "");
 }
 
+/*
+ * The analog gain for this power-up. Google's mixer_paths.xml (caiman): 17 on both amplifiers with the protection
+ * between the samples and the DAC, but 6 for the earpiece (the left one) when it plays straight from the ASP. So what
+ * amp_gain= asks for is given only to an amplifier whose protection runs; without it no more than 6.
+ */
+#define GAIN_UNPROTECTED        6
+
+static void
+amp_set_gain(int chip, bool protected)
+{
+	uint32_t gain = 0;
+
+	PE_parse_boot_argn("amp_gain", &gain, sizeof(gain));
+	if (gain > 17) {
+		gain = 17;                              /* (Android's: never over it) */
+	}
+	if (!protected && gain > GAIN_UNPROTECTED) {
+		gain = GAIN_UNPROTECTED;
+	}
+	amp_update(chip, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, gain << L41_AMP_GAIN_PCM_SHIFT);
+	printf("zuma amp: %s: gain %u (%s)\n", chip ? "right" : "left", gain, protected ? "protected" : "NOT protected");
+}
+
 /* both amplifiers on (the AoC's TDM running) or off: Linux's "Main AMP" PRE_PMU / POST_PMD (cs35l41_global_enable) */
 int akita_amp_speaker(int on);
 int
@@ -1101,9 +1118,8 @@ akita_amp_speaker(int on)
 		int ms;
 
 		if (on) {
-			if (mode >= 4 && protection_loaded[chip]) {
-				protection_start(chip);         /* (on failure the DAC stays on ASP RX1: what amp=2 plays) */
-			}
+			/* (on failure the DAC stays on ASP RX1: what amp=2 plays, at the lower gain) */
+			amp_set_gain(chip, mode >= 4 && protection_loaded[chip] && protection_start(chip));
 			amp_test_key(chip, true);
 			amp_write(chip, 0x2084, 0x002f1aa0);    /* cs35l41_pup_patch */
 			amp_test_key(chip, false);

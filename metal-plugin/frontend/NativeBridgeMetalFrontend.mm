@@ -807,6 +807,7 @@ static void answerMissing(NSInvocation *invocation) {
 // caller's usual resource synchronization. Storage dependency checks are in the runtime.
 static NSMutableSet *gInFlight;
 static void waitForResource(id resource);
+static BOOL resourceIsComplete(id resource);
 // Resource SPI the runtime has no state for: no protected content (Metal's default options), and no owner transfer
 // (memory attribution is the kernel driver's, by the importing task), refused as not supported.
 #define NB_RESOURCE_SPI \
@@ -814,6 +815,7 @@ static void waitForResource(id resource);
 - (id<MTLHeap>)heap {return _parentHeap;} \
 - (BOOL)isAliasable {return NO;} \
 - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
+- (BOOL)isComplete {return resourceIsComplete(self);} \
 - (void)waitUntilComplete {waitForResource(self);}
 @interface NBBuffer : NBObject
 @property(nonatomic) NmbBuffer *handle;
@@ -827,6 +829,7 @@ static void waitForResource(id resource);
 @property(nonatomic) NmbTexture *handle;
 @property(nonatomic) uint32_t pvrtc;   // the PVRTC format the texture was asked for, decoded into its RGBA8 (0: none)
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length;
+- (void)replaceA1BGR5Region:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row;
 @property(nonatomic) NmbTextureDescriptor descriptor;
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
@@ -834,10 +837,14 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
 @property(nonatomic) NSUInteger heapOffset;
-@property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
-- (void)countUse;
+@property(nonatomic) NmbTexture *sampled;   // the swizzled view shaders read, for a texture made with a swizzle (sampledThrough), and the swizzle
+@property(nonatomic) uint32_t sampledKey;
+- (NmbTexture *)sampledHandle;
 @end
-// The render server counts the surfaces it textures in use while the textures live (countUse).
+// The render server counts a surface in use while a command buffer that draws from or into it is encoded or in flight (-noteSurface:), not for
+// as long as a texture over it lives: Core Animation keeps a texture per surface of a video's layer until the layer goes, so no
+// frame of a playing video ever came back to its decoder's pool, which made a new surface for each (YouTube: 975 of them, 2.3 GB,
+// in two minutes, then a frozen picture).
 static const bool gCountsSurfaceUse=!strcmp(getprogname(),"backboardd");
 // A no-copy import keeps its pages until the runtime frees it, which can be after the buffer object goes (a command buffer still using
 // it). The owner's release (Metal's deallocator, an IOSurface's mapping) waits for that, as Metal's does: run earlier, the owner could
@@ -983,8 +990,10 @@ static bool gNarrowXR=false;
 // texel blends the A and B images, each interpolated bilinearly between the four block centres around it (wrapping at the edges),
 // by its modulation value. A level's blocks lie in Morton order, the y bit lowest. The 2-bit format's interpolated modulation
 // mode is approximated (the texels it stores, their neighbours' mean between).
-static bool isPvrtc(uint64_t format) {return format>=160 && format<=167;}
-static uint64_t pvrtcCarrier(uint64_t format) {return (format&1)?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
+// A1BGR5Unorm (41: OpenGL's UNSIGNED_SHORT_5_5_5_1, its alpha the low bit) is no format of Mali's either, and goes the same way.
+static const uint64_t kA1BGR5=41;
+static bool isPvrtc(uint64_t format) {return (format>=160 && format<=167) || format==kA1BGR5;}
+static uint64_t pvrtcCarrier(uint64_t format) {return (format&1) && format!=kA1BGR5?71 /* RGBA8Unorm_sRGB */:70 /* RGBA8Unorm */;}
 struct PvrtcColor {float r,g,b,a;};
 static int pvrtc45(int v) {return (v<<1)|(v>>3);}
 static int pvrtc35(int v) {return (v<<2)|(v>>1);}
@@ -1072,10 +1081,26 @@ static MTLPixelFormat dexr(MTLPixelFormat f) {
  if(!gDexr)return f;
  switch((unsigned long)f){case 552:case 553:case 554:case 555:return MTLPixelFormatRGBA16Float;default:return f;}
 }
+// A texture's swizzle as Metal's key: its four channels' bytes, red's lowest. Vulkan has swizzles on views only, and the runtime refuses a
+// swizzled texture that is written or drawn into, as Metal does but for OpenGL ES (writeSwizzleEnabled). So a texture here is made without
+// its swizzle, and what shaders are given is a swizzled view of it (sampledHandle).
+static const uint32_t kDefaultSwizzle=0x05040302;
+static NBTexture *sampledThrough(NBTexture *texture,uint32_t key) {
+ if(!texture || key==kDefaultSwizzle)return texture;
+ const NmbTextureDescriptor d=texture.descriptor;
+ const bool cube=d.type==MTLTextureTypeCube || d.type==MTLTextureTypeCubeArray;
+ const uint64_t levels[2]={0,MAX(d.levels,1)},slices[2]={0,MAX(d.array_length,1)*(cube?6:1)};
+ NmbTexture *view=nmb_texture_new_view_swizzled(texture.handle,d.format,d.type,levels,slices,key);
+ if(!view){NBLOG(@"native-metal: swizzle %08x of a texture (fmt %llu) refused: %@",key,(unsigned long long)d.format,lastError());return texture;}
+ texture.sampled=view;texture.sampledKey=key;return texture;
+}
+static NBTexture *sampledAs(NBTexture *texture,MTLTextureDescriptor *d) {
+ const MTLTextureSwizzleChannels channels=d.swizzle;uint32_t key=0;memcpy(&key,&channels,sizeof key);return sampledThrough(texture,key);
+}
 static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,bool deviceMemory=false) {
  if(!d)return false;
  *out={(uint64_t)d.textureType,gNarrowXR?narrowXR(d.pixelFormat):(uint64_t)(deviceMemory?dexr(d.pixelFormat):d.pixelFormat),d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
-       textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable")};
+       textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),0};
  if(isPvrtc(out->format)) {
   static std::atomic<bool> told;
   if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\n";(void)!write(2,note,strlen(note));}
@@ -1084,8 +1109,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,
  return true;
 }
 @implementation NBTexture
-- (void)dealloc {nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
-- (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+- (void)dealloc {if(_sampled)nmb_texture_release(_sampled);nmb_texture_release(_handle);if(_surface)CFRelease(_surface);}
 - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
 - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
 - (NSUInteger)width {return _descriptor.width;}
@@ -1107,6 +1131,9 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,
 - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
 - (id<MTLTexture>)parentTexture {return _parent;}
 - (NSUInteger)rotation {return _descriptor.rotation;}
+- (NmbTexture *)sampledHandle {return _sampled?_sampled:_handle;}
+- (uint32_t)swizzleKey {return _sampledKey?_sampledKey:_descriptor.swizzle?(uint32_t)_descriptor.swizzle:kDefaultSwizzle;}
+- (MTLTextureSwizzleChannels)swizzle {const uint32_t key=[self swizzleKey];MTLTextureSwizzleChannels channels;memcpy(&channels,&key,sizeof key);return channels;}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
  const uint64_t answer=nmb_texture_set_purgeable_state(_handle,state);
  if(!answer)NBLOG(@"native-metal: texture setPurgeableState refused: %@",lastError());
@@ -1117,19 +1144,26 @@ NB_RESOURCE_SPI
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}
+ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
  if(_descriptor.format==MTLPixelFormatRGBA16Float)format=dexr(format);
- return [self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,0,nullptr,nullptr,true)];
+ return (id<MTLTexture>)sampledThrough((NBTexture *)[self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,0,nullptr,nullptr,true)],_sampledKey?_sampledKey:kDefaultSwizzle);
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
  if(_descriptor.format==MTLPixelFormatRGBA16Float)format=dexr(format);
- return [self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,type,l,s,false)];
+ return (id<MTLTexture>)sampledThrough((NBTexture *)[self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,type,l,s,false)],_sampledKey?_sampledKey:kDefaultSwizzle);
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)channels {
+ uint32_t key=0;memcpy(&key,&channels,sizeof key);
+ const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
+ if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+ if(_descriptor.format==MTLPixelFormatRGBA16Float)format=dexr(format);
+ return [self view:nmb_texture_new_view_swizzled(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,type,l,s,key)];
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
@@ -1140,12 +1174,25 @@ NB_RESOURCE_SPI
         (unsigned long)r.size.width,(unsigned long)r.size.height,(unsigned long)level,(unsigned long)slice,(unsigned long)row,
         (unsigned long long)_descriptor.width,(unsigned long long)_descriptor.height,(unsigned long long)_descriptor.format,
         (unsigned long long)_descriptor.options,_surface?IOSurfaceGetID(_surface):0u);
+ if(_pvrtc==kA1BGR5){[self replaceA1BGR5Region:r mipmapLevel:level slice:slice withBytes:bytes bytesPerRow:row?:r.size.width*2];return;}
  if(_pvrtc) {   // PVRTC blocks: decoded into the RGBA8 texture (the region taken as a whole level of its size)
   [self replacePvrtcRegion:r mipmapLevel:level slice:slice withBytes:bytes length:pvrtcLevelBytes((uint32_t)r.size.width,(uint32_t)r.size.height,
    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
   return;
  }
  if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+}
+- (void)replaceA1BGR5Region:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+ const size_t width=r.size.width,height=r.size.height;if(!bytes || !width || !height)return;
+ std::vector<uint8_t> rgba(width*height*4);uint8_t *out=rgba.data();
+ for(size_t y=0;y<height;y++)for(size_t x=0;x<width;x++,out+=4) {
+  uint16_t t;memcpy(&t,(const uint8_t *)bytes+y*row+x*2,2);
+  auto wide=[](unsigned v)->uint8_t {return (uint8_t)(v<<3|v>>2);};
+  out[0]=wide(t>>11);out[1]=wide(t>>6&31);out[2]=wide(t>>1&31);out[3]=t&1?255:0;
+ }
+ const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,width,height,1};
+ if(!nmb_texture_replace(_handle,region,level,slice,rgba.data(),width*4,width*4*height,rgba.size()))
+  NBLOG(@"native-metal: A1BGR5 replaceRegion refused: %@",lastError());
 }
 - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length {
  const bool twoBit=_pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165,alpha=_pvrtc>=164;
@@ -1409,6 +1456,7 @@ static NBTexture *blockTextureFromBuffer(NBBuffer *buffer,MTLTextureDescriptor *
 @property(nonatomic,strong) NBLibrary *library;      // where it came from (stitching reads its bitcode), and the values it was
 @property(nonatomic,strong) NSData *bitCodeHashData;
 @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
+@property(nonatomic) BOOL gles,sizesPoints;   // one of OpenGL ES's (glesFunction), and whether it returns a point size
 @end
 @implementation NBFunction
 - (void)dealloc {if(_handle)nmb_function_release(_handle);}
@@ -1595,6 +1643,144 @@ static NSData *functionBitcode(NBFunction *function) {
  }
  return nil;
 }
+// OpenGL ES clips z to -w..w and Metal to 0..w; Apple's GPUs have a switch for it (the pipeline's setOpenGLModeEnabled:). Here each vertex
+// function's returned position takes z = (z + w) / 2, which is the same depth in the same clip volume.
+struct LLVMNames {
+ unsigned (*mdCount)(void *,const char *),(*nodeCount)(void *);void (*mdOperands)(void *,const char *,void **),(*nodeOperands)(void *,void **);
+ const char *(*mdString)(void *,unsigned *);void *(*firstBlock)(void *),*(*nextBlock)(void *),*(*terminator)(void *),*(*isReturn)(void *),*(*operand)(void *,unsigned);
+ int (*operandCount)(void *);void (*setOperand)(void *,unsigned,void *);void *(*builder)(void *);void (*builderFree)(void *),(*before)(void *,void *);
+ void *(*extractValue)(void *,void *,unsigned,const char *),*(*insertValue)(void *,void *,void *,unsigned,const char *),*(*extractElement)(void *,void *,void *,const char *);
+ void *(*insertElement)(void *,void *,void *,void *,const char *),*(*fadd)(void *,void *,void *,const char *),*(*fmul)(void *,void *,void *,const char *);
+ void *(*firstFunction)(void *),*(*nextFunction)(void *),*(*firstUse)(void *),*(*user)(void *),*(*isCall)(void *),*(*fdiv)(void *,void *,void *,const char *);
+ const char *(*valueName)(void *,size_t *);void (*replaceUses)(void *,void *),(*erase)(void *),(*deleteFunction)(void *);
+ void *(*fsub)(void *,void *,void *,const char *),*(*call)(void *,void *,void *,void **,unsigned,const char *),*(*addFunction)(void *,const char *,void *);
+ void *(*namedFunction)(void *,const char *),*(*functionType)(void *,void **,unsigned,int);
+ void (*setFast)(void *,unsigned);   // LLVMSetFastMathFlags, where this LLVM has it
+ void *(*int32)(void *),*(*constInt)(void *,unsigned long long,int),*(*constReal)(void *,double),*(*typeOf)(void *);
+ bool load(void *llvm) {
+  const std::pair<void **,const char *> names[]={{(void **)&mdCount,"LLVMGetNamedMetadataNumOperands"},{(void **)&nodeCount,"LLVMGetMDNodeNumOperands"},
+   {(void **)&mdOperands,"LLVMGetNamedMetadataOperands"},{(void **)&nodeOperands,"LLVMGetMDNodeOperands"},{(void **)&mdString,"LLVMGetMDString"},
+   {(void **)&firstBlock,"LLVMGetFirstBasicBlock"},{(void **)&nextBlock,"LLVMGetNextBasicBlock"},{(void **)&terminator,"LLVMGetBasicBlockTerminator"},
+   {(void **)&isReturn,"LLVMIsAReturnInst"},{(void **)&operand,"LLVMGetOperand"},{(void **)&operandCount,"LLVMGetNumOperands"},{(void **)&setOperand,"LLVMSetOperand"},
+   {(void **)&builder,"LLVMCreateBuilderInContext"},{(void **)&builderFree,"LLVMDisposeBuilder"},{(void **)&before,"LLVMPositionBuilderBefore"},
+   {(void **)&extractValue,"LLVMBuildExtractValue"},{(void **)&insertValue,"LLVMBuildInsertValue"},{(void **)&extractElement,"LLVMBuildExtractElement"},
+   {(void **)&insertElement,"LLVMBuildInsertElement"},{(void **)&fadd,"LLVMBuildFAdd"},{(void **)&fmul,"LLVMBuildFMul"},{(void **)&int32,"LLVMInt32TypeInContext"},
+   {(void **)&constInt,"LLVMConstInt"},{(void **)&constReal,"LLVMConstReal"},{(void **)&typeOf,"LLVMTypeOf"},
+   {(void **)&firstFunction,"LLVMGetFirstFunction"},{(void **)&nextFunction,"LLVMGetNextFunction"},{(void **)&firstUse,"LLVMGetFirstUse"},{(void **)&user,"LLVMGetUser"},
+   {(void **)&isCall,"LLVMIsACallInst"},{(void **)&fdiv,"LLVMBuildFDiv"},{(void **)&valueName,"LLVMGetValueName2"},{(void **)&replaceUses,"LLVMReplaceAllUsesWith"},
+   {(void **)&erase,"LLVMInstructionEraseFromParent"},{(void **)&deleteFunction,"LLVMDeleteFunction"},{(void **)&fsub,"LLVMBuildFSub"},{(void **)&call,"LLVMBuildCall2"},
+   {(void **)&addFunction,"LLVMAddFunction"},{(void **)&namedFunction,"LLVMGetNamedFunction"},{(void **)&functionType,"LLVMFunctionType"}};
+  *(void **)&setFast=dlsym(llvm,"LLVMSetFastMathFlags");
+  for(auto &[slot,name]:names)if(!(*slot=dlsym(llvm,name))){NSLog(@"native-metal: OpenGL ES shaders: no %s; depth keeps OpenGL's range",name);return false;}
+  return true;
+ }
+ // Which of the vertex function's outputs is `what` (air.position), or -1; `function` gets the function.
+ int returns(void *module,const char *what,void **function=nullptr) const {
+  if(mdCount(module,"air.vertex")!=1)return -1;
+  void *entry=nullptr,*parts[8]={};mdOperands(module,"air.vertex",&entry);
+  if(!entry || nodeCount(entry)<2 || nodeCount(entry)>8)return -1;
+  nodeOperands(entry,parts);if(function)*function=parts[0];
+  const unsigned outputs=parts[1]?nodeCount(parts[1]):0;std::vector<void *> output(outputs);if(outputs)nodeOperands(parts[1],output.data());
+  for(unsigned i=0;i<outputs;i++) {
+   std::vector<void *> words(output[i]?nodeCount(output[i]):0);if(words.empty())continue;
+   nodeOperands(output[i],words.data());unsigned length=0;const char *text=words[0]?mdString(words[0],&length):nullptr;
+   if(text && length==strlen(what) && !memcmp(text,what,length))return (int)i;
+  }
+  return -1;
+ }
+ // GLSL's mod(x, y) is x - y * floor(x / y), an intrinsic of Apple's compiler that no Metal function has (fmod truncates).
+ void lowerMod(void *context,void *module) const {
+  std::vector<void *> mods;size_t length=0;
+  for(void *f=firstFunction(module);f;f=nextFunction(f)){const char *n=valueName(f,&length);if(n && length>8 && !memcmp(n,"air.mod.",8))mods.push_back(f);}
+  if(mods.empty())return;
+  void *b=builder(context);
+  for(void *f:mods) {
+   const std::string floorName="air.floor."+std::string(valueName(f,&length)).substr(8);
+   while(void *use=firstUse(f)) {
+    void *at=user(use);if(!isCall(at))break;
+    void *x=operand(at,0),*y=operand(at,1),*type=typeOf(x),*signature=functionType(type,&type,1,0);
+    void *floor=namedFunction(module,floorName.c_str());if(!floor)floor=addFunction(module,floorName.c_str(),signature);
+    auto fast=[&](void *v){if(setFast && v)setFast(v,0x7f);return v;};
+    before(b,at);void *q=fast(fdiv(b,x,y,""));
+    void *whole=fast(call(b,signature,floor,&q,1,"")),*result=fsub(b,x,fmul(b,y,whole,""),"");
+    replaceUses(at,result);erase(at);
+   }
+   if(!firstUse(f))deleteFunction(f);
+  }
+  builderFree(b);
+ }
+ void metalDepth(void *context,void *module) const {
+  void *function=nullptr;const int position=returns(module,"air.position",&function);
+  if(position<0 || !function)return;
+  void *b=builder(context),*i32=int32(context),*two=constInt(i32,2,0),*three=constInt(i32,3,0);
+  for(void *block=firstBlock(function);block;block=nextBlock(block)) {
+   void *ret=terminator(block);if(!ret || !isReturn(ret) || operandCount(ret)!=1)continue;
+   before(b,ret);
+   void *all=operand(ret,0),*p=extractValue(b,all,(unsigned)position,""),*z=extractElement(b,p,two,""),*w=extractElement(b,p,three,"");
+   void *depth=fmul(b,fadd(b,z,w,""),constReal(typeOf(z),0.5),"");
+   setOperand(ret,0,insertValue(b,all,insertElement(b,p,depth,two,""),(unsigned)position,""));
+  }
+  builderFree(b);
+ }
+};
+static id<MTLFunction> glesFunction(const void *ir,dispatch_data_t inputs) {
+ static void *(*contextNew)(void),*(*generate)(void *,const void *,size_t),*(*generateWith)(void *,const void *,size_t,const void *,size_t),*(*writeModule)(void *);
+ static void (*contextFree)(void *),(*moduleFree)(void *),(*bufferFree)(void *);
+ static const char *(*bufferStart)(void *);static size_t (*bufferSize)(void *);
+ static bool ready,ranged;static LLVMNames names;static dispatch_once_t once;static std::mutex lock;
+ dispatch_once(&once,^{
+  void *plugin=dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib",RTLD_NOW);
+  if(!plugin){NSLog(@"native-metal: OpenGL ES shaders: %s",dlerror());return;}
+  // the LLVM the plug-in itself is linked with: its modules are that library's objects
+  void *llvm=nullptr;
+  for(uint32_t i=0,n=_dyld_image_count();i<n && !llvm;i++) {
+   const char *name=_dyld_get_image_name(i);
+   if(name && strstr(name,"/GPUCompiler.framework/") && strstr(name,"/libLLVM.dylib"))llvm=dlopen(name,RTLD_NOW);
+  }
+  if(!llvm){NSLog(@"native-metal: OpenGL ES shaders: no LLVM loaded");return;}
+  *(void **)&contextNew=dlsym(llvm,"LLVMContextCreate");*(void **)&contextFree=dlsym(llvm,"LLVMContextDispose");
+  *(void **)&moduleFree=dlsym(llvm,"LLVMDisposeModule");*(void **)&writeModule=dlsym(llvm,"LLVMWriteBitcodeToMemoryBuffer");
+  *(void **)&bufferStart=dlsym(llvm,"LLVMGetBufferStart");*(void **)&bufferSize=dlsym(llvm,"LLVMGetBufferSize");
+  *(void **)&bufferFree=dlsym(llvm,"LLVMDisposeMemoryBuffer");
+  *(void **)&generate=dlsym(plugin,"oglCodeGenServiceGenerateIR");
+  *(void **)&generateWith=dlsym(plugin,"oglCodeGenServiceGenerateIRWithPluginData");   // not exported by iOS 27.2's
+  void (*initialize)(void)=(void (*)(void))dlsym(plugin,"oglCodeGenServiceInitialize");
+  ready=contextNew && contextFree && moduleFree && writeModule && bufferStart && bufferSize && bufferFree && generate && initialize;
+  ranged=names.load(llvm);
+  if(ready)initialize();else NSLog(@"native-metal: OpenGL ES shaders: the compiler's plug-in or LLVM lacks a function");
+ });
+ uint32_t length=0;if(ir)memcpy(&length,ir,sizeof length);
+ if(!ready || !length)return nil;
+ const void *given=nullptr;size_t givenLength=0;
+ dispatch_data_t mapped=inputs?dispatch_data_create_map(inputs,&given,&givenLength):nil;
+ static std::atomic<int> told{0};
+ if(givenLength && !generateWith && !told.exchange(1))NSLog(@"native-metal: an OpenGL ES shader came with %zu bytes of input description, unused",givenLength);
+ __block NSData *bitcode=nil;__block bool sizesPoints=false;
+ {
+  std::lock_guard<std::mutex> guard(lock);
+  onLargeStack(^{
+   void *context=contextNew();const uint8_t *bytes=(const uint8_t *)ir+sizeof length;
+   void *module=givenLength && generateWith?generateWith(context,bytes,length,given,givenLength):generate(context,bytes,length);
+   if(module) {
+    if(ranged){sizesPoints=names.returns(module,"air.point_size")>=0;names.metalDepth(context,module);names.lowerMod(context,module);}
+    void *buffer=writeModule(module);
+    if(buffer){bitcode=[NSData dataWithBytes:bufferStart(buffer) length:bufferSize(buffer)];bufferFree(buffer);}
+    moduleFree(module);
+   }
+   contextFree(context);
+  });
+ }
+ (void)mapped;
+ if(!bitcode){noteProblem(@"an OpenGL ES shader could not be opened");return nil;}
+ NmbLibrary *handle=nmb_library_new(gDevice,bitcode.bytes,bitcode.length,true);
+ if(!handle){noteProblem([NSString stringWithFormat:@"OpenGL ES shader: %@",lastError()]);return nil;}
+ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bitcode;
+ char name[256]="";if(nmb_library_function_count(handle))nmb_library_function_name(handle,0,name,sizeof name);
+ NmbFunction *function=nmb_function_new(handle,name);
+ if(!function){noteProblem([NSString stringWithFormat:@"OpenGL ES shader function %s: %@",name,lastError()]);return nil;}
+ NBFunction *made=[NBFunction new];made.handle=function;made.name=@(name);made.functionType=(MTLFunctionType)nmb_function_type(function);made.library=library;
+ made.gles=YES;made.sizesPoints=sizesPoints;return (id<MTLFunction>)made;
+}
 static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  const uint8_t *file=library.bytes;const size_t length=library.length;const char *wanted=name.UTF8String;
  if(!file || !wanted || length<88 || memcmp(file,"MTLB",4) || file[10]!=1)return nil;
@@ -1635,6 +1821,8 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its functions, formats and vertex layout
+@property(nonatomic) int32_t numberBuffer;       // OpenGL ES: the vertex buffer with each vertex's instance number, or -1; where in it, and its stride
+@property(nonatomic) uint32_t numberOffset,numberStride;
 @property(nonatomic) BOOL skipDraws;            // NATIVE_METAL_SKIP_PIPELINE: its label matches, the draws made with it are left out
 @end
 @implementation NBRenderPipeline
@@ -1703,6 +1891,7 @@ static BOOL skipPipelineLabel(NSString *label) {
 @interface NBDepthStencil : NBObject
 @property(nonatomic) NmbDepthStencil *handle;
 @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its depth test and write
+@property(nonatomic) BOOL readsDepth,writesDepth,readsStencil,writesStencil;   // private: OpenGL ES loads and stores an attachment by them
 @end
 @implementation NBDepthStencil
 - (void)dealloc {nmb_depth_stencil_release(_handle);}
@@ -1851,6 +2040,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 // The sampled sources watched for a rewrite while the GPU could read them (gWatchSources), kept alive until completion.
 @property(nonatomic,strong) NSMutableSet *sampled;
 - (void)watchTexture:(NBTexture *)texture;
+- (void)noteSurface:(NBTexture *)texture;   // a texture over a surface: flushed at commit, counted in use until completion
+- (void)forgetSurfaces;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
 @property(nonatomic) BOOL schedulingDelivered;
@@ -2109,6 +2300,17 @@ static void encodeDrain() {
 #define ENCODE(...) encodeLater([=]{__VA_ARGS__;})
 // Held while a resource wait reads an in-flight command buffer's runtime handle and while a locally refused command buffer frees it.
 static std::mutex gRuntimeHandleLock;
+// Whether no committed command buffer still uses the resource (OpenGL ES asks before it writes into one from the CPU).
+static BOOL resourceIsComplete(id resource) {
+ encodeDrain();
+ NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+ for(NBCommandBuffer *commandBuffer in pending) {
+  std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
+  if([resource isKindOfClass:[NBBuffer class]]?nmb_command_buffer_uses_buffer(commandBuffer.handle,[(NBBuffer *)resource handle])!=0:
+     [resource isKindOfClass:[NBTexture class]] && nmb_command_buffer_uses_texture(commandBuffer.handle,[(NBTexture *)resource handle])!=0)return NO;
+ }
+ return YES;
+}
 static void waitForResource(id resource) {
  encodeDrain();   // every committed command buffer's uses recorded
  const uint64_t began=nowUs();
@@ -2334,9 +2536,9 @@ static bool wallpaperTexture(NBTexture *texture) {
  if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
  [self dumpBind:texture index:index stage:stage+4];
- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
+ if(texture && [(NBTexture *)texture surface])[_commandBuffer noteSurface:(NBTexture *)texture];
  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
- ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+ ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture sampledHandle]:nullptr,(uint32_t)index) what:"setTexture"]);
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
@@ -2422,26 +2624,50 @@ static bool wallpaperTexture(NBTexture *texture) {
 @end
 
 @interface NBRenderEncoder : NBEncoder
+// The height of a pass whose colour attachment is stored upside down (Apple's yInvert, which OpenGL ES sets for a layer's drawable), or 0:
+// the viewport, scissor and winding are mirrored for it.
+@property(nonatomic) NSUInteger invertHeight;
+@property(nonatomic) BOOL untransformed;   // setViewportTransformEnabled:NO: vertices are in the target's pixels already
+@property(nonatomic) MTLViewport viewport;   // the last one set
+@property(nonatomic) BOOL openGL;   // an OpenGL ES pass (its descriptor's openGLModeEnabled)
+@property(nonatomic,strong) NSArray<MTLRenderPassColorAttachmentDescriptor *> *colors;   // an OpenGL ES pass's, for a resolve it asks for late
+@property(nonatomic,strong) MTLRenderPassDescriptor *resolves;   // setColorResolveTexture:: the pass that makes them, after this one
 @end
-@implementation NBRenderEncoder
+@implementation NBRenderEncoder {
+ NBRenderPipeline *_pipeline;__unsafe_unretained id<MTLBuffer> _vertexBuffers[31];NSUInteger _vertexOffsets[31];   // an OpenGL ES pass's, as they are set now (the command buffer holds them)
+}
+// OpenGL ES draws each instance of some draws by itself, with its number written beside every vertex, where Apple's GPUs read gl_InstanceID.
+// The shader takes the number as a built-in here, so it becomes the draw's first instance.
+- (NSUInteger)instance:(NSUInteger)b vertex:(NSInteger)v count:(NSUInteger)count {
+ const int32_t at=_pipeline?_pipeline.numberBuffer:-1;if(at<0 || count!=1 || b || v<0 || !_vertexBuffers[at])return b;
+ const uint8_t *data=(const uint8_t *)_vertexBuffers[at].contents;const size_t from=_vertexOffsets[at]+(size_t)v*_pipeline.numberStride+_pipeline.numberOffset;
+ uint32_t number=0;if(data && from+4<=_vertexBuffers[at].length)memcpy(&number,data+from,4);
+ return number;
+}
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(dumpRange().first)self.dumpPipeline=state;
- _skipPipeline=((NBRenderPipeline *)state).skipDraws;
+ _skipPipeline=((NBRenderPipeline *)state).skipDraws;if(_openGL)_pipeline=(NBRenderPipeline *)state;
  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
  ENCODE([self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"]);
 }
-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+ if(_openGL){if(i>=31 && i<36)i-=5;/* transform feedback's, past Metal's table */if(i<31){_vertexBuffers[i]=b;_vertexOffsets[i]=o;}}
+ [self buffer:b offset:o index:i stage:1];}
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:2];}
-- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:1];}
+- (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+ if(_openGL){if(i>=31 && i<36)i-=5;if(i<31)_vertexOffsets[i]=o;}
+ [self offset:o index:i stage:1];}
 - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:2];}
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
- for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:1];
+ for(NSUInteger k=0;k<r.length;k++)[self setVertexBuffer:b[k] offset:o[k] atIndex:r.location+k];
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
  for(NSUInteger k=0;k<r.length;k++)[self buffer:b[k] offset:o[k] index:r.location+k stage:2];
 }
-- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:1];}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
+ if(_openGL){if(i>=31 && i<36)i-=5;if(i<31)_vertexBuffers[i]=nil;}
+ [self bytes:p length:n index:i stage:1];}
 - (void)setFragmentBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:p length:n index:i stage:2];}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:1];}
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self texture:t index:i stage:2];}
@@ -2470,8 +2696,19 @@ static bool wallpaperTexture(NBTexture *texture) {
  if(gDrawStats)[self noteState:kDSDepth key:0 object:(__bridge const void *)state value:0];
  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
 }
+// Vulkan always transforms. A viewport of 2x2 around (0,0), Y down, leaves x and y as they are, and the driver does not clip to exactly that
+// one (PanVK patch 0014).
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+ if(_untransformed==!enabled)return;
+ _untransformed=!enabled;[(id<MTLRenderCommandEncoder>)self setViewport:_viewport];
+}
 - (void)setViewport:(MTLViewport)v {
- _viewWidth=v.width;_viewHeight=v.height;
+ _viewport=v;if(_untransformed)v=(MTLViewport){-1,1,2,-2,0,1};
+ // OpenGL ES gives the middle of its depth range as znear, for a z of -w..w; its vertex functions return 0..w here (metalDepth)
+ // (a range that gives no depth of 0..1 that way is one of its own passes', which is as it is)
+ else if(_openGL){const double nearest=2*v.znear-v.zfar;if(nearest>-1e-6 && nearest<1+1e-6)v.znear=fmin(fmax(nearest,0),1);}
+ _viewWidth=v.width;_viewHeight=fabs(v.height);
+ if(self.invertHeight){v.originY=self.invertHeight-v.originY;v.height=-v.height;}
  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
@@ -2479,6 +2716,7 @@ static bool wallpaperTexture(NBTexture *texture) {
  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
 }
 - (void)setScissorRect:(MTLScissorRect)r {
+ if(const NSUInteger h=self.invertHeight){const NSUInteger top=MIN(r.y,h),end=MIN(r.y+r.height,h);r.y=h-end;r.height=end-top;}
  const std::array<uint64_t,4> values={r.x,r.y,r.width,r.height};
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u scissor %lu,%lu %lux%lu",self.commandBuffer.dumpPasses,
                                                  (unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height]);
@@ -2490,7 +2728,7 @@ static bool wallpaperTexture(NBTexture *texture) {
  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
                                                  cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue]);
- if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"]);
+ if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue^(self.invertHeight?1:0),fill.unsignedLongLongValue) what:"raster state"]);
 }
 - (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
 - (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
@@ -2498,6 +2736,31 @@ static bool wallpaperTexture(NBTexture *texture) {
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(gDrawStats)[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }
+// glBlitFramebuffer of a whole multisampled framebuffer resolves in the pass that drew it, which the runtime's passes cannot take up late: a
+// pass of its own that loads the samples and resolves them follows.
+- (void)setColorResolveTexture:(id<MTLTexture>)t slice:(NSUInteger)slice depthPlane:(NSUInteger)plane level:(NSUInteger)level atIndex:(NSUInteger)index {
+ MTLRenderPassColorAttachmentDescriptor *from=index<_colors.count?_colors[index]:nil;
+ if(!from.texture || !t){noteProblem(@"a late resolve of a pass without that attachment");return;}
+ if(!_resolves)_resolves=[MTLRenderPassDescriptor renderPassDescriptor];
+ MTLRenderPassColorAttachmentDescriptor *c=_resolves.colorAttachments[index];
+ c.texture=from.texture;c.level=from.level;c.slice=from.slice;c.depthPlane=from.depthPlane;c.loadAction=MTLLoadActionLoad;
+ c.storeAction=MTLStoreActionStoreAndMultisampleResolve;c.resolveTexture=t;c.resolveSlice=slice;c.resolveDepthPlane=plane;c.resolveLevel=level;
+}
+- (void)endEncoding {
+ [super endEncoding];
+ if(MTLRenderPassDescriptor *resolves=_resolves){_resolves=nil;[[(id<MTLCommandBuffer>)self.commandBuffer renderCommandEncoderWithDescriptor:resolves] endEncoding];}
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+ if(_resolves.colorAttachments[index].texture)action=MTLStoreActionStore;
+ ENCODE([self check:nmb_render_set_store_action(self.handle,(uint32_t)index,action) what:"setColorStoreAction"]);}
+- (void)setDepthStoreAction:(MTLStoreAction)action {ENCODE([self check:nmb_render_set_store_action(self.handle,8,action) what:"setDepthStoreAction"]);}
+- (void)setStencilStoreAction:(MTLStoreAction)action {ENCODE([self check:nmb_render_set_store_action(self.handle,9,action) what:"setStencilStoreAction"]);}
+// OpenGL ES asks for the last vertex of a primitive to give its flat varyings (1); every draw takes the first's.
+- (void)setProvokingVertexMode:(NSUInteger)mode {(void)mode;}
+// The alpha test is OpenGL ES 1's alone and is not made (its pipelines ask for it by setAlphaTestEnabled:).
+- (void)setAlphaTestReferenceValue:(float)value {(void)value;}
+// An indexed strip restarts at the all-ones index whatever Metal is told here, as Apple's GPUs do.
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled {(void)enabled;}
 - (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
  static std::atomic<bool> told{false};
@@ -2541,7 +2804,40 @@ static bool wallpaperTexture(NBTexture *texture) {
  if(skipFormat)for(unsigned i=0;i<16;i++)if(_fragmentFormats[i]==skipFormat)return YES;
  return skip.pass && self.commandBuffer.dumpPasses==skip.pass && index>=skip.first && index<=skip.last;
 }
+// OpenGL ES's line loops and triangle fans, which Metal has as two private primitive types (5 and 6): drawn as indexed lists of the same
+// primitives, a fan's triangles each with its own vertex first, as OpenGL orders them. An index of all ones starts another (OpenGL ES 3).
+enum : NSUInteger {kPrimitiveLoop=5,kPrimitiveFan=6};
+- (BOOL)drawList:(NSUInteger)t start:(NSInteger)s count:(NSUInteger)n indices:(const void *)from type:(MTLIndexType)k instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+ if(t!=kPrimitiveLoop && t!=kPrimitiveFan)return NO;
+ const MTLPrimitiveType list=t==kPrimitiveFan?MTLPrimitiveTypeTriangle:MTLPrimitiveTypeLine;
+ auto build=[=](NSUInteger count) {
+  std::vector<uint32_t> out;out.reserve(count*3);
+  auto index=[=](NSUInteger j)->uint32_t {return !from?(uint32_t)j:k==MTLIndexTypeUInt16?((const uint16_t *)from)[j]:((const uint32_t *)from)[j];};
+  const uint32_t restart=!from?UINT32_MAX:k==MTLIndexTypeUInt16?0xffff:UINT32_MAX;
+  for(NSUInteger first=0;first<count;) {
+   NSUInteger end=first;while(end<count && !(from && index(end)==restart))end++;
+   if(t==kPrimitiveFan){for(NSUInteger j=first+1;j+1<end;j++){out.push_back(index(j));out.push_back(index(j+1));out.push_back(index(first));}}
+   else if(end-first>1)for(NSUInteger j=first;j<end;j++){out.push_back(index(j));out.push_back(index(j+1<end?j+1:first));}
+   first=end+1;
+  }
+  return out;
+ };
+ id<MTLBuffer> buffer=nil;NSUInteger count=0;
+ static id<MTLBuffer> fans;static dispatch_once_t once;static const NSUInteger kShared=1024;   // a fan without indices starts as every longer one does
+ if(!from && t==kPrimitiveFan && n<=kShared) {
+  dispatch_once(&once,^{auto v=build(kShared);fans=[self.commandBuffer.device newBufferWithBytes:v.data() length:v.size()*4 options:0];});
+  buffer=fans;count=n<3?0:(n-2)*3;
+ } else {
+  const auto v=build(n);count=v.size();
+  if(count)buffer=[self.commandBuffer.device newBufferWithBytes:v.data() length:count*4 options:0];
+ }
+ if(count && buffer)[self drawIndexedPrimitives:list indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:buffer indexBufferOffset:0
+                                 instanceCount:i baseVertex:s baseInstance:b];
+ return YES;
+}
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+ if(_openGL)b=[self instance:b vertex:(NSInteger)s count:i];
+ if([self drawList:t start:(NSInteger)s count:n indices:nullptr type:MTLIndexTypeUInt32 instanceCount:i baseInstance:b])return;
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
  if(wallpaperFit())[self fitWallpaperFirst:s count:n indices:nullptr indexSize:0 baseVertex:0];
@@ -2558,6 +2854,14 @@ static bool wallpaperTexture(NBTexture *texture) {
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+ if(_openGL && _pipeline.numberBuffer>=0 && b.contents && o+n*(k==MTLIndexTypeUInt16?2:4)<=b.length && n) {
+  uint32_t first=0;memcpy(&first,(const uint8_t *)b.contents+o,k==MTLIndexTypeUInt16?2:4);bi=[self instance:bi vertex:(NSInteger)first+v count:i];
+ }
+ if((NSUInteger)t==kPrimitiveLoop || (NSUInteger)t==kPrimitiveFan) {
+  const NSUInteger size=k==MTLIndexTypeUInt16?2:4;
+  if(!b.contents || o+n*size>b.length){noteProblem(@"a triangle fan or line loop whose indices the CPU cannot read is not drawn");return;}
+  [self drawList:t start:v count:n indices:(const uint8_t *)b.contents+o type:k instanceCount:i baseInstance:bi];return;
+ }
  [self.commandBuffer.resourceOwners addObject:b];
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
@@ -2648,7 +2952,7 @@ static bool wallpaperTexture(NBTexture *texture) {
   id o=objects[i];
   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
   [self.commandBuffer.resourceOwners addObject:o];
-  if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
+  if([(NBTexture *)o surface])[self.commandBuffer noteSurface:(NBTexture *)o];
  }
  return true;
 }
@@ -2691,7 +2995,12 @@ static bool wallpaperTexture(NBTexture *texture) {
  if([(NBTexture *)d pvrtc]) {   // PVRTC blocks: decoded from the buffer's contents now, as the copy is encoded
   const uint8_t *contents=(const uint8_t *)[s contents];
   if(!contents){[self.commandBuffer refuse:@"a PVRTC copy from a buffer with no CPU contents"];return;}
-  const uint32_t f=[(NBTexture *)d pvrtc];const bool twoBit=f==160 || f==161 || f==164 || f==165;
+  const uint32_t f=[(NBTexture *)d pvrtc];
+  if(f==kA1BGR5) {
+   const NSUInteger across=row?:z.width*2;if(o+across*(z.height-1)+z.width*2>[s length]){[self.commandBuffer refuse:@"a copy past its buffer"];return;}
+   [(NBTexture *)d replaceA1BGR5Region:MTLRegionMake2D(dO.x,dO.y,z.width,z.height) mipmapLevel:level slice:slice withBytes:contents+o bytesPerRow:across];return;
+  }
+  const bool twoBit=f==160 || f==161 || f==164 || f==165;
   const size_t want=pvrtcLevelBytes((uint32_t)z.width,(uint32_t)z.height,twoBit),have=[s length]>o?[s length]-o:0;
   [(NBTexture *)d replacePvrtcRegion:MTLRegionMake2D(dO.x,dO.y,z.width,z.height) mipmapLevel:level slice:slice withBytes:contents+o length:std::min(want,have)];
   return;
@@ -2998,7 +3307,16 @@ static char kUserDictionaryKey;
  if(self){createdUs=nowUs();submitCpuBegin=submitCpuEnd=-1;createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();sampleWindowOpen();}
  return self;
 }
-- (void)dealloc {nmb_command_buffer_release(_handle);}
+- (void)dealloc {[self forgetSurfaces];nmb_command_buffer_release(_handle);}
+- (void)noteSurface:(NBTexture *)texture {
+ if([_surfaces containsObject:texture])return;
+ [_surfaces addObject:texture];
+ if(gCountsSurfaceUse)IOSurfaceIncrementUseCount(texture.surface);
+}
+- (void)forgetSurfaces {
+ if(gCountsSurfaceUse)for(NBTexture *texture in _surfaces)IOSurfaceDecrementUseCount(texture.surface);
+ [_surfaces removeAllObjects];
+}
 - (void)watchTexture:(NBTexture *)texture {
  const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
  const size_t length=(size_t)texture.rowBytes*(size_t)texture.descriptor.height;
@@ -3125,13 +3443,13 @@ static char kUserDictionaryKey;
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[_surfaces addObject:texture];
+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface)[self noteSurface:texture];
   [_resourceOwners addObject:texture];
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   if(a.resolveTexture) {
    if(![(id)a.resolveTexture isKindOfClass:[NBTexture class]])return false;
    NBTexture *resolve=(NBTexture *)a.resolveTexture;
-   [_resourceOwners addObject:resolve];if(resolve.surface)[_surfaces addObject:resolve];
+   [_resourceOwners addObject:resolve];if(resolve.surface)[self noteSurface:resolve];
    out.resolve_texture=resolve.handle;out.resolve_level=a.resolveLevel;
    out.resolve_slice=a.resolveSlice;out.resolve_depth_plane=a.resolveDepthPlane;
   }
@@ -3152,7 +3470,21 @@ static char kUserDictionaryKey;
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  NmbCommandBuffer *handle=_handle;
- return [self encoder:[NBRenderEncoder new] make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ NBRenderEncoder *render=[NBRenderEncoder new];
+ static const SEL inverted=sel_registerName("yInvert"),glMode=sel_registerName("openGLModeEnabled");
+ if([d respondsToSelector:glMode] && ((BOOL (*)(id,SEL))objc_msgSend)(d,glMode)) {
+  NSMutableArray *colors=[NSMutableArray array];for(unsigned i=0;i<8;i++)[colors addObject:[d.colorAttachments[i] copy]];
+  render.openGL=YES;render.colors=colors;
+ }
+ MTLRenderPassColorAttachmentDescriptor *target=d.colorAttachments[0];
+ if(target.texture && [target respondsToSelector:inverted] && ((BOOL (*)(id,SEL))objc_msgSend)(target,inverted))
+  render.invertHeight=MAX((NSUInteger)1,target.texture.height>>target.level);
+ id<MTLRenderCommandEncoder> made=[self encoder:render make:^{return nmb_render_encoder_new(handle,&pass);} what:@"renderCommandEncoder"];
+ if(made && render.invertHeight) {
+  [made setViewport:(MTLViewport){0,0,(double)MAX((NSUInteger)1,target.texture.width>>target.level),(double)render.invertHeight,0,1}];
+  [made setFrontFacingWinding:MTLWindingClockwise];
+ }
+ return made;
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
@@ -3205,7 +3537,7 @@ static char kUserDictionaryKey;
  }
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
- [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
+ [self forgetSurfaces];[_resourceOwners removeAllObjects];
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
  trimHeldImports(false);
@@ -3569,7 +3901,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
  p->fragment_private_linked=p->linked[3].data();p->fragment_private_linked_count=p->linked[3].size();
  for(unsigned i=0;i<8;i++) {
   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];
-  p->colors[i]={gNarrowXR?narrowXR(a.pixelFormat):(uint64_t)dexr(a.pixelFormat),(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
+  p->colors[i]={a.pixelFormat==kA1BGR5?(uint64_t)MTLPixelFormatRGBA8Unorm:gNarrowXR?narrowXR(a.pixelFormat):(uint64_t)dexr(a.pixelFormat),(uint64_t)a.writeMask,(uint64_t)a.blendingEnabled,(uint64_t)a.sourceRGBBlendFactor,(uint64_t)a.destinationRGBBlendFactor,
       (uint64_t)a.rgbBlendOperation,(uint64_t)a.sourceAlphaBlendFactor,(uint64_t)a.destinationAlphaBlendFactor,(uint64_t)a.alphaBlendOperation};
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=d.rasterSampleCount;
@@ -3577,6 +3909,8 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
  if(MTLVertexDescriptor *v=d.vertexDescriptor) {
   for(unsigned i=0;i<31;i++) {
    MTLVertexAttributeDescriptor *a=v.attributes[i];if(a.format==MTLVertexFormatInvalid)continue;
+   // OpenGL ES describes a shader's vertex and instance numbers as attributes of two private formats; the shader takes them as built-ins.
+   if((NSUInteger)a.format==43 || (NSUInteger)a.format==44)continue;
    p->vertex_inputs=1;p->attributes[i]={(uint64_t)a.format,a.offset,a.bufferIndex};
    if(a.bufferIndex<31){MTLVertexBufferLayoutDescriptor *l=v.layouts[a.bufferIndex];p->layouts[a.bufferIndex]={l.stride,(uint64_t)l.stepFunction,l.stepRate};}
   }
@@ -3747,6 +4081,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
 - (NSString *)description {return [NSString stringWithFormat:@"<NBArgument %@ type %lu index %lu>",self.name,(unsigned long)self.type,(unsigned long)self.index];}
 @end
 @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
+@property(nonatomic) NSUInteger usageFlags;   // private: bit 7, the vertex function sets a point size (OpenGL ES draws no points without)
 @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
 @end
 @implementation NBRenderPipelineReflection
@@ -3783,6 +4118,9 @@ static NSArray *reflectionArguments(NSArray *bindings) {
 }
 // Metal answers a reflection where the options ask for argument or buffer type information.
 static bool wantsReflection(MTLPipelineOption options) {return options&(MTLPipelineOptionArgumentInfo|MTLPipelineOptionBufferTypeInfo);}
+static MTLRenderPipelineReflection *glesReflection(NBFunction *vertex) {
+ NBRenderPipelineReflection *reflection=[NBRenderPipelineReflection new];reflection.usageFlags=vertex.sizesPoints?1<<7:0;return reflection;
+}
 static id renderReflection(const NmbRenderPipelineDescriptor *p) {
  NSDictionary *json=reflectionJSON(nmb_render_pipeline_reflection(p),"render pipeline");
  if(!json)return nil;
@@ -3977,7 +4315,7 @@ static char dvmMemoryReleaseKey;
  }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
- texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
+ texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)sampledAs(texture,d);
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {return [self textureWithDescriptor:d offset:UINT64_MAX];}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset {return [self textureWithDescriptor:d offset:offset];}
@@ -4176,6 +4514,14 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  NmbQueue *handle=nmb_queue_new(gDevice);if(!handle)return nil;
  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
 }
+// OpenGL ES (AppleMetalGLRenderer.bundle, which runs it on the system's Metal device) asks three things no Metal client does. Its queue:
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)d {(void)d;return [(id<MTLDevice>)self newCommandQueue];}
+// The colour storage of a pass, which a framebuffer object's attachments are held against (0 made every one incomplete): eight of 128 bits.
+- (NSUInteger)maxFramebufferStorageBits {return 1024;}
+// And its shaders: not a library, but the AIR module of one function in GLEngine's own packing (a u32 length, then that many bytes), which
+// Metal's compiler opens with OpenGLES.framework's plug-in. The same plug-in opens it here, and LLVM writes it as the bitcode a library is of.
+- (id<MTLFunction>)newFunctionWithGLESIR:(const void *)ir inputsDescription:(dispatch_data_t)inputs functionType:(NSUInteger)type {return glesFunction(ir,inputs);}
+- (id<MTLFunction>)newFunctionWithGLESIR:(const void *)ir functionType:(NSUInteger)type {return glesFunction(ir,nil);}
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d {
  if(!d)return nil;
  NmbHeap *handle=nmb_heap_new(gDevice,d.type,d.size,(uint64_t)d.resourceOptions);
@@ -4258,7 +4604,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
- return (id<MTLTexture>)texture;
+ return (id<MTLTexture>)sampledAs(texture,d);
 }
 // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
 // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
@@ -4281,7 +4627,7 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);return (id<MTLTexture>)sampledAs(texture,d);
 }
 - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
@@ -4465,7 +4811,8 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
- if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p);
+ if(handle && reflection && wantsReflection(options))*reflection=[(id)d.vertexFunction isKindOfClass:[NBFunction class]] && ((NBFunction *)d.vertexFunction).gles?
+  glesReflection((NBFunction *)d.vertexFunction):(MTLRenderPipelineReflection *)renderReflection(p);
  delete p;
  journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
  if(!handle) {
@@ -4526,7 +4873,13 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
   return nil;
  }
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=d.label;gPipelines++;if(error)*error=nil;
- state.skipDraws=skipPipelineLabel(d.label);
+ state.skipDraws=skipPipelineLabel(d.label);state.numberBuffer=-1;
+ if([(NBFunction *)d.vertexFunction gles])for(unsigned i=0;i<31;i++) {
+  MTLVertexAttributeDescriptor *a=d.vertexDescriptor.attributes[i];
+  if((NSUInteger)a.format!=44 || a.bufferIndex>=31)continue;
+  MTLVertexBufferLayoutDescriptor *l=d.vertexDescriptor.layouts[a.bufferIndex];
+  if(l.stepFunction==MTLVertexStepFunctionPerVertex){state.numberBuffer=(int32_t)a.bufferIndex;state.numberOffset=(uint32_t)a.offset;state.numberStride=(uint32_t)l.stride;}
+ }
  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
  return (id<MTLRenderPipelineState>)state;
 }
@@ -4571,7 +4924,11 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  return row;
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
- NmbSamplerDescriptor s={(uint64_t)d.minFilter,(uint64_t)d.magFilter,(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
+ // MTLSamplerMinMagFilterBicubic (2, private): the hardware has no such filter, and what the runtime puts in its place gives nothing
+ // at all on this GPU. RenderBox scales pictures through it: every icon an application brings as a bitmap and that is wanted in
+ // another size than it has came out blank, and was kept so in IconServices' cache. Linear, then.
+ const auto filter=[](MTLSamplerMinMagFilter f) {return (uint64_t)(f==2?MTLSamplerMinMagFilterLinear:f);};
+ NmbSamplerDescriptor s={filter(d.minFilter),filter(d.magFilter),(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
      (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,d.maxAnisotropy,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};
  NmbSampler *handle=nmb_sampler_new(gDevice,&s);
  if(!handle){NBLOG(@"native-metal: sampler refused: %@",lastError());return nil;}
@@ -4585,6 +4942,12 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  NmbDepthStencil *handle=nmb_depth_stencil_new(gDevice,&s);
  if(!handle){NBLOG(@"native-metal: depth/stencil state refused: %@",lastError());return nil;}
  NBDepthStencil *state=[NBDepthStencil new];state.handle=handle;
+ state.readsDepth=d.depthCompareFunction!=MTLCompareFunctionAlways;state.writesDepth=d.depthWriteEnabled;
+ for(MTLStencilDescriptor *f in @[d.frontFaceStencil?:[MTLStencilDescriptor new],d.backFaceStencil?:[MTLStencilDescriptor new]]) {
+  const bool writes=f.writeMask && (f.stencilFailureOperation!=MTLStencilOperationKeep || f.depthFailureOperation!=MTLStencilOperationKeep ||
+                                    f.depthStencilPassOperation!=MTLStencilOperationKeep);
+  state.writesStencil|=writes;state.readsStencil|=writes || f.stencilCompareFunction!=MTLCompareFunctionAlways;
+ }
  if(dumpRange().first)state.dumpInfo=[NSString stringWithFormat:@"compare %lu write %d%@",(unsigned long)d.depthCompareFunction,d.depthWriteEnabled,
                                       d.frontFaceStencil.stencilCompareFunction!=MTLCompareFunctionAlways || d.frontFaceStencil.depthStencilPassOperation?@" stencil":@""];
  return (id<MTLDepthStencilState>)state;

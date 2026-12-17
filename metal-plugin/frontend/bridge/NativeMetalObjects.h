@@ -87,6 +87,7 @@ uint64_t nmb_buffer_gpu_address(const NmbBuffer *);
 struct NmbTextureDescriptor {
     uint64_t type, format, width, height, depth, levels, samples, array_length, usage, options;
     uint64_t rotation, framebuffer_only, is_drawable;
+    uint64_t swizzle;   /* the four MTLTextureSwizzle bytes, red's lowest (Metal's swizzle key); 0 for the default */
 };
 /* Heaps: type 0 automatic / 1 placement; offset UINT64_MAX asks an automatic heap to place the resource. */
 NmbHeap *nmb_heap_new(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
@@ -119,6 +120,9 @@ bool nmb_texture_replace(NmbTexture *, const uint64_t region[6], uint64_t level,
                          uint64_t bytes_per_image, uint64_t length);
 bool nmb_texture_get_bytes(const NmbTexture *, void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t length,
                            const uint64_t region[6], uint64_t level, uint64_t slice);
+
+NmbTexture *nmb_texture_new_view_swizzled(NmbTexture *, uint64_t format, uint64_t type, const uint64_t levels[2],
+                                          const uint64_t slices[2], uint64_t swizzle);
 
 /* A metallib (a universal one gives its AIR64 slice), or with air set bare AIR bitcode. */
 NmbLibrary *nmb_library_new(NmbDevice *, const void *bytes, size_t length, bool air);
@@ -290,6 +294,8 @@ bool nmb_render_set_raster(NmbEncoder *, uint64_t cull_mode, uint64_t winding, u
 bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t back);
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
+/* which: 0..7 a colour attachment, 8 depth, 9 stencil */
+bool nmb_render_set_store_action(NmbEncoder *, uint32_t which, uint64_t action);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);

@@ -1,0 +1,46 @@
+panvk: a 2x2 viewport around (0,0) is no viewport transform, not a clip box
+
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -866,6 +866,17 @@
+    return VK_SUCCESS;
+ }
+ 
++/* A viewport of 2x2 around (0,0) leaves x and y as they are: how Metal's
++ * frontend turns the viewport transform off. It stands for no transform, not for
++ * a box to clip to.
++ */
++static inline bool
++viewport_is_passthrough(const VkViewport *viewport)
++{
++   return viewport->x == -1.0f && viewport->width == 2.0f &&
++          fabsf(viewport->height) == 2.0f;
++}
++
+ #if PAN_ARCH >= 12
+ static void
+ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+@@ -923,6 +934,11 @@
+          int maxy =
+             MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
+ 
++         if (viewport_is_passthrough(viewport)) {
++            minx = miny = 0;
++            maxx = maxy = UINT16_MAX;
++         }
++
+          /* Make sure we don't end up with a max < min when width/height is 0 */
+          maxx = maxx > minx ? maxx - 1 : maxx;
+          maxy = maxy > miny ? maxy - 1 : maxy;
+@@ -974,6 +990,11 @@
+          int maxy =
+             MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
+ 
++         if (viewport_is_passthrough(viewport)) {
++            minx = miny = 0;
++            maxx = maxy = UINT16_MAX;
++         }
++
+          assert(scissor->offset.x >= 0 && scissor->offset.y >= 0);
+          minx = MAX2(scissor->offset.x, minx);
+          miny = MAX2(scissor->offset.y, miny);

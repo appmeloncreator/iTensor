@@ -1,0 +1,158 @@
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+index 8933be620..a8c80b26c 100644
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -142,7 +142,8 @@ impl Attrs {
+             _ => return Err(site.err(AbiError::BadValue, Some(Key::Sample.name()))),
+         };
+         match (self.flat, sampling, self.perspective) {
+-            (true, None, None) => Ok(Some(Interpolation::Flat)),
++            // Apple's GLSL compiler states a flat input's sampling too, which then says nothing.
++            (true, None | Some(Sampling::Center), None) => Ok(Some(Interpolation::Flat)),
+             (false, Some(sampling), Some(perspective)) => Ok(Some(Interpolation::Smooth {
+                 sampling,
+                 perspective,
+diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
+index 2ee42b366..46de2ae5a 100644
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -117,14 +117,17 @@ pub(super) fn decode(m: &Module, meter: &mut Meter) -> Result<AirAbi, Error> {
+             Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
+             Named::LanguageVersion => {
+                 let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
+-                if n.string(Some("air.language_version"))? != b"Metal" {
++                let language = n.string(Some("air.language_version"))?;
++                // Apple's GLSL compiler names its modules so, at version 1.0.0.
++                if language != b"Metal" && language != b"OpenGL ES GLSL" {
+                     return Err(site.err(AbiError::BadValue, Some("air.language_version")));
+                 }
+-                abi.language = Some(LanguageVersion(Version {
++                let version = Version {
+                     major: n.u32(None)?,
+                     minor: n.u32(None)?,
+                     patch: n.u32(None)?,
+-                }));
++                };
++                abi.language = Some(LanguageVersion(version));
+                 n.finish()?;
+             }
+             Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
+@@ -277,6 +280,8 @@ fn compile_options(
+                 c.denorms_disable = true;
+                 continue;
+             }
++            // Apple's GLSL compiler states this one: `double` is no type of GLSL ES's.
++            b"air.compile.native_double_disable" => continue,
+             b"air.compile.denorms_disable" => return Err(site.err(AbiError::BadValue, key)),
+             _ => return Err(site.err(AbiError::UnknownKey, key)),
+         };
+diff --git a/crates/metal2vulkan-air/src/canon/interface.rs b/crates/metal2vulkan-air/src/canon/interface.rs
+index 2518e8d8e..597b0fd7c 100644
+--- a/crates/metal2vulkan-air/src/canon/interface.rs
++++ b/crates/metal2vulkan-air/src/canon/interface.rs
+@@ -196,6 +196,7 @@ impl Values<'_> {
+             let arg = p.param;
+             self.role(&mut p.role)
+                 .map_err(|e| located(e, &ep.name, Some(arg)))?;
++            private_buffer(&mut p.role);
+             if past_table(&p.role) {
+                 return Err(InputError::new(
+                     InputErrorKind::Abi(AbiError::SlotPastTable),
+@@ -272,6 +273,16 @@ const THREADGROUP_TABLE: u64 = 31;
+ const TEXTURE_TABLE: u64 = 128;
+ const SAMPLER_TABLE: u64 = 16;
+ 
++/// Apple's OpenGL ES compiler gives transform feedback five buffer slots past Metal's table (31 to
++/// 35), which its GPUs have. They become 26 to 30 here, as the frontend binds them.
++fn private_buffer(r: &mut ParamRole) {
++    if let ParamRole::Buffer(b) = r {
++        if let (AbiInt::Const(index @ 31..=35), AbiInt::Const(1)) = (b.location.index, b.location.count) {
++            b.location.index = AbiInt::Const(index - 5);
++        }
++    }
++}
++
+ /// Whether the resolved argument-table slots of entry parameter role `r` run past Metal's table
+ /// for its kind. A buffer or argument buffer, whose `count` elements are a buffer table's slots
+ /// `index .. index + count`, and an acceleration structure, visible function table, or intersection
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+index 8b500be83..3e24a8569 100644
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -286,6 +286,8 @@ pub(super) const TABLE: &[(&str, Domain, Shape)] = {
+         ("fmod", F(M::Fmod), Same(2)),
+         ("atan2", F(M::Atan2), Same(2)),
+         ("fma", F(M::Fma), Same(3)),
++        // Apple's GLSL compiler's, for `a * b + c`.
++        ("mad", F(M::Fma), Same(3)),
+         ("mix", F(M::Mix), Same(3)),
+         ("clamp", F(M::Clamp), Same(3)),
+         ("fmin3", F(M::FMin3), Same(3)),
+diff --git a/crates/metal2vulkan-runtime/src/color_resolve.rs b/crates/metal2vulkan-runtime/src/color_resolve.rs
+index 86c998d8b..aa6825658 100644
+--- a/crates/metal2vulkan-runtime/src/color_resolve.rs
++++ b/crates/metal2vulkan-runtime/src/color_resolve.rs
+@@ -76,6 +76,12 @@ pub(super) const METAL_SAMPLES: u32 = 4;
+ /// format's rules where the format has them and the device's average is not measured to be
+ /// Metal's at that count (the module docs). `None` where the device resolves it in the pass.
+ pub(super) fn exact(device: &Device, format: Format, samples: u32) -> Option<ColorResolveFormat> {
++    // PanVK's input attachment read of a multisampled image gives zeros (measured on a Mali-G715),
++    // so the exact resolve writes black there. Mali resolves as it writes its tiles out: an average
++    // that may differ from Metal's in the last bit.
++    if device.properties().description.driver_id == Some(metal2vulkan::vk::DriverId::MESA_PANVK) {
++        return None;
++    }
+     // Rules that hold at that count: a half's at 2 samples only.
+     let rules = ColorResolveFormat::of(format).filter(|rules| rules.resolves(samples))?;
+     (samples > 1 && !average_is_metals(device, samples)).then_some(rules)
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs b/crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs
+index 50650947b..3c011899b 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/unrasterized.rs
+@@ -23,6 +23,9 @@ use super::indirect_arguments::{CODE, DOMAIN};
+ use crate::error::{Error, MetalError, Problem};
+ use metal2vulkan::error::Error as CompileError;
+ 
++/// Whether such a state is made all the same, its vertex function's results going nowhere.
++const ACCEPTED: bool = true;
++
+ /// Metal's `localizedDescription` for it.
+ const DESCRIPTION: &str =
+     "RasterizationEnabled is false but the vertex shader's return type is not void";
+@@ -31,6 +34,8 @@ const DESCRIPTION: &str =
+ /// function `returns` a value, as the descriptor answers under the creation's budget.
+ pub(crate) fn check(call: &'static str, returns: Result<bool, CompileError>) -> Result<(), Error> {
+     match returns {
++        // OpenGL ES makes such states while GL_RASTERIZER_DISCARD is on.
++        Ok(true) if ACCEPTED => Ok(()),
+         Ok(true) => Err(Error::MetalError(MetalError::new(
+             call,
+             Problem::UnrasterizedVertexReturn,
+diff --git a/crates/metal2vulkan-runtime/src/render_state.rs b/crates/metal2vulkan-runtime/src/render_state.rs
+index c7b65210c..6c6125569 100644
+--- a/crates/metal2vulkan-runtime/src/render_state.rs
++++ b/crates/metal2vulkan-runtime/src/render_state.rs
+@@ -1554,6 +1554,11 @@ pub(super) fn guard_points(
+     announce: bool,
+ ) -> Option<Compensation> {
+     let profile = device.compile_device().profile();
++    // Mali clips a point by pixels, at the scissor box, and not by its center, so it needs no band (and PanVK's points with
++    // the band's clip distances drew nothing at all).
++    if device.properties().description.driver_id == Some(metal2vulkan::vk::DriverId::MESA_PANVK) {
++        return compensation;
++    }
+     let limits = profile.limits();
+     let depth = compensation.is_some_and(|c| c.depth.is_some());
+     let needed = clip_distances + 4 + if depth { 2 } else { 0 };
+@@ -2091,6 +2096,11 @@ pub(super) fn depth_bias_effect(constant: f32, slope: f32, clamp: f32) -> Option
+ /// no width or height (at an integer origin) draws nothing. A triangle's own coverage never
+ /// leaves them.
+ fn viewport_pixels(viewport: &Viewport, extent: [i64; 2]) -> [[i64; 2]; 2] {
++    // The frontend's stand-in for `setViewportTransformEnabled:NO`, whose vertices are in pixels: it
++    // bounds nothing.
++    if [viewport.origin_x, viewport.origin_y, viewport.width, viewport.height] == [-1.0, 1.0, 2.0, -2.0] {
++        return [[0, extent[0]], [0, extent[1]]];
++    }
+     let empty = viewport.width == 0.0 || viewport.height == 0.0;
+     let axis = |origin: f64, size: f64, limit: i64| {
+         let (lo, hi) = if size < 0.0 {

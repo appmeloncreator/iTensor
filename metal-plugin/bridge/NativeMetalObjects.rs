@@ -7,6 +7,7 @@
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+use metal2vulkan::metal::{TextureSwizzle, TextureSwizzleChannels};
 use metal2vulkan::metal::{
     BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
@@ -966,6 +967,8 @@ pub struct NmbTextureDescriptor {
     pub rotation: u64,
     pub framebuffer_only: u64,
     pub is_drawable: u64,
+    /// The four `MTLTextureSwizzle` bytes, red's lowest (Metal's swizzle key); 0 for the default.
+    pub swizzle: u64,
 }
 
 pub struct NmbTexture(Texture);
@@ -986,7 +989,30 @@ fn texture_descriptor(d: *const NmbTextureDescriptor) -> Result<TextureDescripto
     out.rotation = d.rotation;
     out.framebuffer_only = d.framebuffer_only != 0;
     out.is_drawable = d.is_drawable != 0;
+    if d.swizzle != 0 {
+        out.swizzle = swizzle(d.swizzle)?;
+    }
     Ok(out)
+}
+
+const SWIZZLES: [TextureSwizzle; 6] =
+    [TextureSwizzle::Zero, TextureSwizzle::One, TextureSwizzle::Red, TextureSwizzle::Green, TextureSwizzle::Blue, TextureSwizzle::Alpha];
+
+/// Metal's swizzle key (the four `MTLTextureSwizzle` bytes, red's lowest) as channels, and back.
+fn swizzle(key: u64) -> Result<TextureSwizzleChannels, String> {
+    let channel = |at: u32| {
+        let raw = (key >> (8 * at)) & 0xff;
+        SWIZZLES.get(raw as usize).copied().ok_or(format!("texture swizzle {raw}"))
+    };
+    Ok(TextureSwizzleChannels::new(channel(0)?, channel(1)?, channel(2)?, channel(3)?))
+}
+
+fn swizzle_key(c: TextureSwizzleChannels) -> u64 {
+    if c.is_default() {
+        return 0;
+    }
+    let raw = |s: TextureSwizzle| SWIZZLES.iter().position(|&x| x == s).unwrap_or(0) as u64;
+    raw(c.red) | raw(c.green) << 8 | raw(c.blue) << 16 | raw(c.alpha) << 24
 }
 
 #[unsafe(no_mangle)]
@@ -1064,6 +1090,24 @@ pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, ki
     })
 }
 
+/// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`: a view of `levels` and `slices` (start, count) with Metal's swizzle key.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_new_view_swizzled(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64,
+                                                key: u64) -> *mut NmbTexture {
+    guard(std::ptr::null_mut(), || {
+        let t = &get(texture)?.0;
+        if levels.is_null() || slices.is_null() {
+            return Err("null levels or slices".into());
+        }
+        // SAFETY: the header's two words each.
+        let (l, s) = unsafe { (std::slice::from_raw_parts(levels, 2), std::slice::from_raw_parts(slices, 2)) };
+        let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
+        let view = t.new_texture_view_with_swizzle(raw::<PixelFormat>(format, "pixel format")?, raw::<TextureType>(kind, "texture type")?,
+                                                   ranges.0, ranges.1, swizzle(key)?);
+        Ok(boxed(NmbTexture(view.map_err(e("swizzled texture view"))?)))
+    })
+}
+
 /// `setPurgeableState:` on a texture: the runtime's answer as Metal's raw state, 0 where it fails.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_set_purgeable_state(texture: *const NmbTexture, state: u64) -> u64 {
@@ -1106,6 +1150,7 @@ pub extern "C" fn nmb_texture_describe(texture: *const NmbTexture, out: *mut Nmb
             rotation: t.rotation(),
             framebuffer_only: u64::from(t.framebuffer_only()),
             is_drawable: u64::from(t.is_drawable()),
+            swizzle: swizzle_key(t.swizzle()),
         };
         Ok(())
     })
@@ -2623,6 +2668,21 @@ pub extern "C" fn nmb_render_set_stencil_reference(encoder: *mut NmbEncoder, fro
 pub extern "C" fn nmb_render_set_depth_bias(encoder: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
     guard(false, || {
         render(encoder)?.set_depth_bias(bias, slope_scale, clamp).map_err(e("depth bias"))?;
+        Ok(true)
+    })
+}
+
+/// `setColorStoreAction:atIndex:` (`which` 0 to 7), `setDepthStoreAction:` (8) and `setStencilStoreAction:` (9).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_store_action(encoder: *mut NmbEncoder, which: u32, action: u64) -> bool {
+    guard(false, || {
+        let (encoder, action) = (render(encoder)?, StoreAction::from_raw(action).map_err(e("store action"))?);
+        match which {
+            8 => encoder.set_depth_store_action(action),
+            9 => encoder.set_stencil_store_action(action),
+            color => encoder.set_color_store_action(action, color),
+        }
+        .map_err(e("late store action"))?;
         Ok(true)
     })
 }

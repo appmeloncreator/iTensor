@@ -1,0 +1,906 @@
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/meson.build b/meson.build
+--- a/meson.build	2026-12-09 09:19:27.000000000 -0500
++++ b/meson.build	2026-12-17 07:00:36.844650291 -0500
+@@ -811,6 +811,10 @@
+       'amdgpu' : _libdrm_checks['amdgpu']['enabled'].to_string('enabled', 'disabled'),
+     },
+   )
++elif host_machine.system() == 'darwin' and with_panfrost_vk
++  # Darwin: PanVK talks Panthor ioctls and DRM syncobjs, which we serve from a userspace libdrm shim
++  # (darwin-drm) in front of the Mali IOKit user client. Found through the cross file's pkg-config.
++  dep_libdrm = dependency('libdrm', required : true)
+ else
+   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
+   # dependencies (such as vk-runtime) linking to it
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+--- a/src/panfrost/lib/kmod/meson.build	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/lib/kmod/meson.build	2026-12-17 07:00:36.703376303 -0500
+@@ -16,6 +16,9 @@
+   libpankmod_lib_link_with += libvdrm
+ endif
+ 
++if host_machine.system() == 'darwin'
++  libpankmod_lib_code = ['pan_kmod.c', 'panthor_kmod.c']
++endif
+ libpankmod_lib_files = files(libpankmod_lib_code)
+ 
+ libpankmod_lib = static_library(
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+--- a/src/panfrost/lib/kmod/pan_kmod.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/lib/kmod/pan_kmod.c	2026-12-17 07:00:36.703620071 -0500
+@@ -12,7 +12,9 @@
+ #include "pan_kmod.h"
+ #include "pan_kmod_backend.h"
+ 
++#ifndef __APPLE__
+ extern const struct pan_kmod_ops panfrost_kmod_ops;
++#endif
+ extern const struct pan_kmod_ops panthor_kmod_ops;
+ #ifdef HAVE_PANFROST_VDRM
+ extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
+@@ -25,7 +27,11 @@
+ } backends[] = {
+    {
+       "panfrost",
++#ifndef __APPLE__
+       &panfrost_kmod_ops,
++#else
++      NULL,
++#endif
+    },
+    {
+       "panthor",
+@@ -81,7 +87,7 @@
+       allocator = &default_allocator;
+ 
+    for (int i = 0; i < ARRAY_SIZE(backends); i++) {
+-      if (pan_kmod_backend_is_enabled(selected_backends, backends[i].name))
++      if (backends[i].ops && pan_kmod_backend_is_enabled(selected_backends, backends[i].name))
+          dev = backends[i].ops->dev_create(fd, flags, allocator);
+       else
+          mesa_logi("skipping '%s'", backends[i].name);
+@@ -174,6 +180,40 @@
+    return bo;
+ }
+ 
++#ifdef __APPLE__
++struct pan_kmod_bo *
++pan_kmod_bo_import_host(struct pan_kmod_dev *dev, void *ptr, size_t size)
++{
++   struct pan_kmod_bo *bo = NULL;
++   struct pan_kmod_bo **slot;
++
++   simple_mtx_lock(&dev->handle_to_bo.lock);
++
++   uint32_t handle;
++   if (drm_darwin_bo_create_host(dev->fd, ptr, size, &handle))
++      goto err_unlock;
++
++   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
++   if (!slot || *slot)
++      goto err_close_handle;
++
++   bo = panthor_kmod_bo_import_handle(dev, handle, size);   /* (iOS: Panthor only) */
++   if (!bo)
++      goto err_close_handle;
++
++   *slot = bo;
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++   return bo;
++
++err_close_handle:
++   drmCloseBufferHandle(dev->fd, handle);
++
++err_unlock:
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++   return NULL;
++}
++#endif
++
+ void
+ pan_kmod_flush_bo_map_syncs_locked(struct pan_kmod_dev *dev)
+ {
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+--- a/src/panfrost/lib/kmod/pan_kmod.h	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/lib/kmod/pan_kmod.h	2026-12-17 07:00:36.705012658 -0500
+@@ -700,6 +700,13 @@
+ }
+ 
+ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
++struct pan_kmod_bo *panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle, uint64_t size);   /* (iOS: host-pointer import) */
++
++#ifdef __APPLE__
++/* A BO over the caller's own pages (VK_EXT_external_memory_host); ptr and size are whole 4 KiB pages. */
++struct pan_kmod_bo *pan_kmod_bo_import_host(struct pan_kmod_dev *dev, void *ptr,
++                                            size_t size);
++#endif
+ 
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/lib/kmod/panthor_kmod.c b/src/panfrost/lib/kmod/panthor_kmod.c
+--- a/src/panfrost/lib/kmod/panthor_kmod.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/lib/kmod/panthor_kmod.c	2026-12-17 07:00:36.704367858 -0500
+@@ -473,7 +473,7 @@
+    pan_kmod_dev_free(bo->dev, bo);
+ }
+ 
+-static struct pan_kmod_bo *
++struct pan_kmod_bo *
+ panthor_kmod_bo_import_handle(struct pan_kmod_dev *dev, uint32_t handle,
+                               uint64_t size)
+ {
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c	2026-12-17 07:00:36.724228151 -0500
+@@ -866,6 +866,17 @@
+    return VK_SUCCESS;
+ }
+ 
++/* A viewport of 2x2 around (0,0) leaves x and y as they are: how Metal's
++ * frontend turns the viewport transform off. It stands for no transform, not for
++ * a box to clip to.
++ */
++static inline bool
++viewport_is_passthrough(const VkViewport *viewport)
++{
++   return viewport->x == -1.0f && viewport->width == 2.0f &&
++          fabsf(viewport->height) == 2.0f;
++}
++
+ #if PAN_ARCH >= 12
+ static void
+ prepare_vp(struct panvk_cmd_buffer *cmdbuf)
+@@ -923,6 +934,11 @@
+          int maxy =
+             MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
+ 
++         if (viewport_is_passthrough(viewport)) {
++            minx = miny = 0;
++            maxx = maxy = UINT16_MAX;
++         }
++
+          /* Make sure we don't end up with a max < min when width/height is 0 */
+          maxx = maxx > minx ? maxx - 1 : maxx;
+          maxy = maxy > miny ? maxy - 1 : maxy;
+@@ -974,6 +990,11 @@
+          int maxy =
+             MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
+ 
++         if (viewport_is_passthrough(viewport)) {
++            minx = miny = 0;
++            maxx = maxy = UINT16_MAX;
++         }
++
+          assert(scissor->offset.x >= 0 && scissor->offset.y >= 0);
+          minx = MAX2(scissor->offset.x, minx);
+          miny = MAX2(scissor->offset.y, miny);
+@@ -2466,7 +2487,7 @@
+                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+ 
+    if (fs) {
+-      out->rt_written = color_attachment_written_mask(fs, &dyns->cal);
++      out->rt_written = color_attachment_effective_written_mask(fs, dyns);
+       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
+       shader_modifies_coverage = fs->info.fs.writes_coverage ||
+                                  fs->info.fs.can_discard || alpha_to_coverage;
+@@ -2505,7 +2526,9 @@
+             VK_IMAGE_ASPECT_COLOR_BIT;
+ 
+          cfg.allow_forward_pixel_to_kill =
+-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
++            fs->info.fs.can_fpk &&
++            (!cmdbuf->state.gfx.render.fpk_needs_all_rts ||
++             !(rt_mask & ~out->rt_written)) &&
+             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
+             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
+ 
+@@ -2665,7 +2688,10 @@
+       panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+    bool dcd2_dirty = fs_user_dirty(cmdbuf) ||
+                      dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP) ||
+-                     dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP);
++                     dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||
++                     /* the written mask leaves out the masked-off attachments */
++                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
++                     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES);
+ #if PAN_ARCH >= 13
+    dcd2_dirty |= dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
+                  dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_TEST_ENABLE) ||
+@@ -2709,6 +2735,8 @@
+       gfx_state_dirty(cmdbuf, IDVS) ||
+       gfx_state_dirty(cmdbuf, OQ) || dcd2_dirty;
+    bool dcd1_dirty = dyn_gfx_state_dirty(cmdbuf, MS_RASTERIZATION_SAMPLES) ||
++                     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
++                     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
+                      dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
+                      /* line mode needs primitive topology */
+                      dyn_gfx_state_dirty(cmdbuf, RS_LINE_MODE) ||
+@@ -3733,6 +3761,7 @@
+    memset(&render->z_attachment, 0, sizeof(render->z_attachment));
+    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+    cmdbuf->state.gfx.render.bound_attachments = 0;
++   render->fpk_needs_all_rts = panvk_fpk_needs_all_rts_from_env();
+ 
+    render->view_mask = inheritance_info->viewMask;
+    render->layer_count = inheritance_info->viewMask ?
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h	2026-12-17 07:00:36.730693119 -0500
+@@ -10,6 +10,9 @@
+ #error "PAN_ARCH must be defined"
+ #endif
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "panvk_blend.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_query.h"
+@@ -52,6 +55,22 @@
+    struct panvk_image_view *dst_iview;
+ };
+ 
++/* PANVK_FPK=bound: a draw may kill the fragments of earlier draws (forward pixel kill, FPK) only if it writes every
++ * color attachment that is bound, which is what this driver used to require of every draw. Without it a draw that
++ * leaves a bound attachment unwritten may kill too. On a Mali-G610 a fragment kills an earlier one only when its draw
++ * writes at least the attachments the earlier fragment's draw writes, so nothing a killed fragment wrote to an
++ * attachment the killer leaves alone is lost (measured for every pair of write sets of two attachments: a heavy draw
++ * writing attachment 1 survives four fills that write attachment 0 only, and those fills kill each other).
++ * Core Animation's passes bind a memoryless, write-masked second color attachment next to the one they fill, and with
++ * the old rule every one of their overdrawn opaque fills was shaded. */
++static inline bool
++panvk_fpk_needs_all_rts_from_env(void)
++{
++   const char *v = getenv("PANVK_FPK");
++
++   return v && !strcmp(v, "bound");
++}
++
+ struct panvk_rendering_state {
+    VkRenderingFlags flags;
+    uint32_t layer_count;
+@@ -59,6 +78,9 @@
+    enum u_tristate first_provoking_vertex;
+ 
+    enum vk_rp_attachment_flags bound_attachments;
++
++   /* PANVK_FPK=bound, read when the render pass instance begins (see panvk_fpk_needs_all_rts_from_env) */
++   bool fpk_needs_all_rts;
+    struct {
+       struct panvk_image_view *iviews[MAX_RTS];
+       /* If non-null, preload_iviews[i] overrides iviews[i] for preloads. */
+@@ -488,6 +510,30 @@
+    return catt_written_mask;
+ }
+ 
++/* The color attachments a draw writes: those its fragment shader writes, less the
++ * ones its blend state masks off (colorWriteMask 0, or color writes disabled).
++ * A masked-off attachment written by the shader is claimed in the draw's render
++ * target mask (DCD flags 1, 2) and so counts as written to the hardware's tile
++ * tracking though its blend descriptor is OFF: a tile the draw fully covers then
++ * left that attachment's tile buffer as it was before the draw, which for a
++ * preload that skips such tiles is unloaded memory (zero): the tile stores out black. */
++static inline uint32_t
++color_attachment_effective_written_mask(
++   const struct panvk_shader_variant *fs,
++   const struct vk_dynamic_graphics_state *dyns)
++{
++   uint32_t mask = color_attachment_written_mask(fs, &dyns->cal);
++   const struct vk_color_blend_state *cb = &dyns->cb;
++
++   for (uint32_t i = 0; i < MAX_RTS && i < cb->attachment_count; i++) {
++      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
++          !cb->attachments[i].write_mask)
++         mask &= ~BITFIELD_BIT(i);
++   }
++
++   return mask;
++}
++
+ static inline uint32_t
+ color_attachment_read_mask(const struct panvk_shader_variant *fs,
+                            const struct vk_input_attachment_location_state *ial,
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+--- a/src/panfrost/vulkan/panvk_device_memory.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_device_memory.c	2026-12-17 07:00:36.721426178 -0500
+@@ -95,6 +95,33 @@
+    if (fd_info && !fd_info->handleType)
+       fd_info = NULL;
+ 
++#ifdef __APPLE__
++   /* VK_EXT_external_memory_host: a BO over the caller's own pages. */
++   const VkImportMemoryHostPointerInfoEXT *host_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++
++   if (host_info && !host_info->handleType)
++      host_info = NULL;
++
++   if (host_info) {
++      if (host_info->handleType !=
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++          (((uintptr_t)host_info->pHostPointer | pAllocateInfo->allocationSize) &
++           4095)) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++
++      mem->bo = pan_kmod_bo_import_host(device->kmod.dev,
++                                        (void *)host_info->pHostPointer,
++                                        pAllocateInfo->allocationSize);
++      if (!mem->bo) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++   } else
++#endif
+    if (fd_info) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -448,6 +475,35 @@
+    return VK_SUCCESS;
+ }
+ 
++#ifdef __APPLE__
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetMemoryHostPointerPropertiesEXT(
++   VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   const struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(device->vk.physical);
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       ((uintptr_t)pHostPointer & 4095))
++      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* The imported pages keep the owner's CPU mapping; the importer cleans and
++    * invalidates its own caches around the GPU's use (as an IOSurface's owner
++    * does), so they are offered as the host-visible coherent types. */
++   pMemoryHostPointerProperties->memoryTypeBits = 0;
++   for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
++      const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      if ((phys_dev->memory.types[i].propertyFlags & want) == want)
++         pMemoryHostPointerProperties->memoryTypeBits |= 1u << i;
++   }
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_GetMemoryFdPropertiesKHR(VkDevice _device,
+                                VkExternalMemoryHandleTypeFlagBits handleType,
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+--- a/src/panfrost/vulkan/panvk_instance.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_instance.c	2026-12-17 07:00:36.733549630 -0500
+@@ -223,7 +223,12 @@
+    }
+ 
+    unsigned build_id_len = build_id_length(note);
++#ifdef __APPLE__
++   /* A Mach-O LC_UUID is 16 bytes; copy_build_id_to_sha1() pads it to a SHA-1. */
++   if (build_id_len < 16) {
++#else
+    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
++#endif
+       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                           "build-id too short.  It needs to be a SHA");
+    }
+@@ -325,3 +330,14 @@
+ {
+    return panvk_GetInstanceProcAddr(instance, pName);
+ }
++
++#ifdef __APPLE__
++/* There is no Khronos loader on iOS: a consumer that opens a Vulkan library by path (the metal2vulkan runtime behind the native Metal
++ * device) opens this one and looks up the loader's entry point. PanVK is the only driver there, so the loader's entry is its own. */
++PUBLIC
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   return panvk_GetInstanceProcAddr(instance, pName);
++}
++#endif
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_mempool.c b/src/panfrost/vulkan/panvk_mempool.c
+--- a/src/panfrost/vulkan/panvk_mempool.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_mempool.c	2026-12-17 07:00:36.720940362 -0500
+@@ -10,16 +10,93 @@
+ 
+ #include "kmod/pan_kmod.h"
+ 
++#include "util/u_atomic.h"
++#include "util/simple_mtx.h"
++
++/* The free BOs of every command pool's BO pools together. A command buffer
++ * that is reset gives its slabs back to its command pool, which keeps them for
++ * the next command buffer, so a command pool holds what its largest command
++ * buffer recorded; a client that makes command pools by the hundred (the Metal
++ * layer keeps one per command buffer it holds at once) held every one of them
++ * for good: 5229 BOs of 64 KiB (330 MiB, every one a handle of the kernel's
++ * table) after a few minutes of scrolling, and the count never went down.
++ * Past this many free BOs, a slab that comes back is released instead. */
++#define PANVK_BO_POOL_MAX_FREE 1024
++static int32_t panvk_bo_pool_free_count;
++
++/* (HakiOS caiman, 2026-12-12) ... but the free BOs sit with the command pools that freed them, and past the limit above every slab that came
++ * back was released while the command pools that recorded next found none of their own and made new ones: some 115 kernel calls a frame of
++ * CoreAnimation's glass (create, GPU address bind, unbind, destroy, ~70-100 us each), 30000 BOs of 64 KiB in eight app openings. Past the
++ * limit, a returned BO goes to this shared list instead (at most PANVK_BO_SPILL_MAX, 64 MiB of slabs), and a pool with none free takes one
++ * of the same size, flags and device from it before it asks the kernel. */
++#define PANVK_BO_SPILL_MAX 1024
++static simple_mtx_t panvk_bo_spill_lock = SIMPLE_MTX_INITIALIZER;
++static struct {
++   struct panvk_priv_bo *bo;
++   unsigned flags;
++} panvk_bo_spill[PANVK_BO_SPILL_MAX];
++static unsigned panvk_bo_spill_count;
++
++static bool
++panvk_bo_spill_put(struct panvk_priv_bo *bo, unsigned flags)
++{
++   bool kept = false;
++   simple_mtx_lock(&panvk_bo_spill_lock);
++   if (panvk_bo_spill_count < PANVK_BO_SPILL_MAX) {
++      panvk_bo_spill[panvk_bo_spill_count].bo = bo;
++      panvk_bo_spill[panvk_bo_spill_count].flags = flags;
++      panvk_bo_spill_count++;
++      kept = true;
++   }
++   simple_mtx_unlock(&panvk_bo_spill_lock);
++   return kept;
++}
++
++static struct panvk_priv_bo *
++panvk_bo_spill_take(struct panvk_device *dev, size_t size, unsigned flags)
++{
++   struct panvk_priv_bo *bo = NULL;
++   simple_mtx_lock(&panvk_bo_spill_lock);
++   for (unsigned i = panvk_bo_spill_count; i-- > 0;) {
++      if (panvk_bo_spill[i].bo->dev == dev && panvk_bo_spill[i].flags == flags &&
++          pan_kmod_bo_size(panvk_bo_spill[i].bo->bo) == size) {
++         bo = panvk_bo_spill[i].bo;
++         panvk_bo_spill[i] = panvk_bo_spill[--panvk_bo_spill_count];
++         break;
++      }
++   }
++   simple_mtx_unlock(&panvk_bo_spill_lock);
++   return bo;
++}
++
+ void
+ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+ {
+    list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
+                             node) {
+       list_del(&bo->node);
++      p_atomic_dec(&panvk_bo_pool_free_count);
+       panvk_priv_bo_unref(bo);
+    }
+ }
+ 
++/* Gives the BOs of a pool that is reset back to the BO pool, up to the limit
++ * above; the rest are released. */
++static void
++panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *bos, unsigned flags)
++{
++   list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
++      list_del(&bo->node);
++      if (p_atomic_read(&panvk_bo_pool_free_count) >= PANVK_BO_POOL_MAX_FREE) {
++         if (!panvk_bo_spill_put(bo, flags))
++            panvk_priv_bo_unref(bo);
++      } else {
++         p_atomic_inc(&panvk_bo_pool_free_count);
++         list_addtail(&bo->node, &bo_pool->free_bos);
++      }
++   }
++}
++
+ /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
+  * when needed.
+  *
+@@ -47,6 +124,7 @@
+       bo =
+          list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
+       list_del(&bo->node);
++      p_atomic_dec(&panvk_bo_pool_free_count);
+    } else {
+       if (pool->big_bo_pool) {
+          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
+@@ -56,11 +134,15 @@
+             if (picked_bo_sz >= bo_sz) {
+                bo = pooled_bo;
+                list_del(&bo->node);
++               p_atomic_dec(&panvk_bo_pool_free_count);
+                break;
+             }
+          }
+       }
+ 
++      if (bo == NULL)
++         bo = panvk_bo_spill_take(pool->dev, bo_sz, pool->props.create_flags);
++
+       if (bo == NULL) {
+          /* We don't know what the BO will be used for, so let's flag it
+           * RW and attach it to both the fragment and vertex/tiler jobs.
+@@ -217,7 +299,7 @@
+ panvk_pool_reset(struct panvk_pool *pool)
+ {
+    if (pool->bo_pool) {
+-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
++      panvk_bo_pool_return(pool->bo_pool, &pool->bos, pool->props.create_flags);
+       list_inithead(&pool->bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
+@@ -227,7 +309,7 @@
+    }
+ 
+    if (pool->big_bo_pool) {
+-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
++      panvk_bo_pool_return(pool->big_bo_pool, &pool->big_bos, pool->props.create_flags);
+       list_inithead(&pool->big_bos);
+    } else {
+       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+--- a/src/panfrost/vulkan/panvk_physical_device.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_physical_device.c	2026-12-17 07:00:36.733731126 -0500
+@@ -77,7 +77,12 @@
+                 const struct panvk_instance *instance, drmDevicePtr drm_device)
+ {
+    const char *path = drm_device->nodes[DRM_NODE_RENDER];
++#ifdef __APPLE__
++   /* No device node on Darwin: the libdrm shim hands out an fd bound to the Mali IOKit user client. */
++   int fd = drm_darwin_open_render();
++#else
+    int fd = open(path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                           "failed to open device '%s'", path);
+@@ -110,6 +115,14 @@
+                    const struct panvk_instance *instance,
+                    drmDevicePtr drm_device)
+ {
++#ifdef __APPLE__
++   /* The shim's "render node" is not a file, there is no st_rdev to report. */
++   device->drm.render_rdev = 0;
++   device->drm.primary_rdev = 0;
++   (void)drm_device;
++   (void)instance;
++   return VK_SUCCESS;
++#else
+    struct stat st;
+ 
+    if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+@@ -129,6 +142,7 @@
+    }
+ 
+    return VK_SUCCESS;
++#endif
+ }
+ 
+ static void
+@@ -454,7 +468,6 @@
+    switch (arch) {
+    case 6:
+    case 7:
+-   case 11:
+    case 14:
+       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+          result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+@@ -466,6 +479,7 @@
+       break;
+ 
+    case 10:
++   case 11:   /* (HakiOS caiman: the Pixel 9 Pro's Mali-G715, v11, run without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER) */
+    case 12:
+    case 13:
+       break;
+@@ -501,7 +515,7 @@
+       /* XXX: Make dri options for thoses */
+       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
+       device->csf.tiler.initial_chunks = 5;
+-      device->csf.tiler.max_chunks = 64;
++      device->csf.tiler.max_chunks = 64;   /* (HakiOS caiman: the 32 MB Darwin cap left frames partly drawn on the G715) */
+    }
+ 
+    if (arch != 10)
+@@ -953,7 +967,12 @@
+    if (fmt.bind & PAN_BIND_DEPTH_STENCIL)
+       features |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+ 
+-   if (features != 0)
++   /* Block-compressed formats stay off the host copy path: on the Mali-G610 the
++    * CPU store into an ASTC 6x6 image's smaller mip levels (7x7 texels, 2x2
++    * blocks) ran past the end of the memory mapping (SIGSEGV in memmove,
++    * AegirPoster's atlas, gpu38); they are copied by a command like any other
++    * image that has no host transfer feature. */
++   if (features != 0 && !util_format_is_compressed(pfmt))
+       features |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+ 
+    return features;
+@@ -1254,6 +1273,7 @@
+ 
+    }
+ 
++
+    VkSubpassResolvePerformanceQueryEXT *subpass_resolve_perf = vk_find_struct(
+       pFormatProperties->pNext, SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
+    if (subpass_resolve_perf) {
+@@ -1533,6 +1553,41 @@
+    VkExternalMemoryHandleTypeFlagBits handleType,
+    VkExternalMemoryProperties *external_properties)
+ {
++#ifdef __APPLE__
++   /* VK_EXT_external_memory_host: a linear 2D image can be bound to the
++    * caller's own pages (the Metal front end's textures over IOSurfaces and
++    * no-copy buffers), so the framebuffer is rendered in place instead of
++    * through a shadow image copied in and out around every pass. Import only,
++    * and only for a linear layout: the pages hold the caller's rows, at the
++    * driver's pitch (VK_IMAGE_TILING_LINEAR) or at the caller's
++    * (DRM_FORMAT_MOD_LINEAR with an explicit plane layout). */
++   if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
++         vk_find_struct_const(
++            pImageFormatInfo->pNext,
++            PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      const bool linear_layout =
++         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR ||
++         (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          mod_info && mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
++
++      if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D || !linear_layout) {
++         return panvk_errorf(
++            physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++            "host allocations back only linear 2D images (VkImageTiling(%d))",
++            pImageFormatInfo->tiling);
++      }
++
++      *external_properties = (VkExternalMemoryProperties){
++         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++         .exportFromImportedHandleTypes = 0,
++         .compatibleHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      };
++      return VK_SUCCESS;
++   }
++#endif
++
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+@@ -1880,6 +1935,23 @@
+       return;
+    }
+ 
++#ifdef __APPLE__
++   /* VK_EXT_external_memory_host: a buffer can be bound to the caller's own pages (the
++    * Metal front end's newBufferWithBytesNoCopy:). Import only; the handle type has no
++    * export, and it is compatible with nothing but itself. */
++   if (pExternalBufferInfo->handleType ==
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      pExternalBufferProperties->externalMemoryProperties =
++         (VkExternalMemoryProperties){
++            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++            .exportFromImportedHandleTypes = 0,
++            .compatibleHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         };
++      return;
++   }
++#endif
++
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c	2026-12-17 07:00:36.733252813 -0500
+@@ -616,6 +616,7 @@
+    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+    memset(&render->fb, 0, sizeof(render->fb));
+    render->bound_attachments = 0;
++   render->fpk_needs_all_rts = panvk_fpk_needs_all_rts_from_env();
+ 
+    const VkMultisampledRenderToSingleSampledInfoEXT *ms2ss_info =
+       vk_find_struct_const(pRenderingInfo,
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+--- a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c	2026-12-17 07:00:36.733893047 -0500
+@@ -779,6 +779,14 @@
+ always_load(const struct pan_fb_load *load,
+             const struct panvk_frame_shader_key *key)
+ {
++   /* PANVK_PRELOAD_ALWAYS=1 (diagnostics): preload every tile of the render area, not
++    * only the tiles a primitive intersects. */
++   static int force = -1;
++   if (force < 0)
++      force = getenv("PANVK_PRELOAD_ALWAYS") != NULL;
++   if (force)
++      return true;
++
+    for (unsigned rt = 0; rt < PAN_MAX_RTS; rt++) {
+       if (pan_fb_shader_key_target_written(&key->key.rts[rt]) &&
+           load->rts[rt].always)
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c	2026-12-17 07:00:36.721257046 -0500
+@@ -168,6 +168,9 @@
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_acquire_unmodified = true,
+       .EXT_external_memory_dma_buf = true,
++#ifdef __APPLE__
++      .EXT_external_memory_host = true,
++#endif
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -334,8 +337,9 @@
+       /* On v13+, the hardware isn't speculatively referencing to invalid
+          indices anymore. */
+       .vertexPipelineStoresAndAtomics =
+-         (PAN_ARCH >= 13 && instance->drirc.misc.enable_vertex_pipeline_stores_atomics) ||
+-         instance->drirc.misc.force_enable_shader_atomics,
++         /* Metal has them on every device, and OpenGL ES's transform feedback
++          * needs them: a vertex run twice stores the same twice. */
++         true,
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize = false,
+       .shaderImageGatherExtended = true,
+@@ -620,6 +624,15 @@
+       .provokingVertexLast = true,
+       .transformFeedbackPreservesProvokingVertex = false,
+ 
++      /* VK_EXT_rasterization_order_attachment_access: a fragment's read of a color
++       * attachment (input attachment, load_tile_pan) waits for the earlier fragments
++       * of its pixel, as the tile buffer is ordered per pixel; the Metal front end's
++       * programmable blending (framebuffer fetch) is built on it. Depth and stencil
++       * are not promised. */
++      .rasterizationOrderColorAttachmentAccess = true,
++      .rasterizationOrderDepthAttachmentAccess = false,
++      .rasterizationOrderStencilAttachmentAccess = false,
++
+       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
+        * make it work, which forces us to apply the same swizzle on the border
+        * color, meaning we need to know the format when preparing the border
+@@ -986,6 +999,8 @@
+       .viewportSubPixelBits = 0,
+       /* Align on a page. */
+       .minMemoryMapAlignment = os_page_size,
++      /* VK_EXT_external_memory_host: whole 4 KiB pages. */
++      .minImportedHostPointerAlignment = 4096,
+       /* The largest buffer texture format is 16B */
+       .minTexelBufferOffsetAlignment = 16,
+       /* Always aligned on a uniform slot (vec4). */
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+--- a/src/panfrost/vulkan/panvk_vX_shader.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/panfrost/vulkan/panvk_vX_shader.c	2026-12-17 07:00:36.732364260 -0500
+@@ -85,6 +85,22 @@
+    case nir_intrinsic_load_viewport_offset:
+       val = load_sysval(b, graphics, bit_size, viewport.offset);
+       break;
++   case nir_intrinsic_load_point_coord: {
++      /* Metal's frontend draws through a viewport of negative height, and
++       * through one of positive height for OpenGL ES's targets, stored bottom
++       * row first: a point's top is then at its highest y. */
++      if (b->shader->info.internal)
++         return false;
++      b->cursor = nir_after_instr(instr);
++      nir_def *scale = load_sysval(b, graphics, 32, viewport.scale);
++      nir_def *x = nir_channel(b, &intr->def, 0);
++      nir_def *y = nir_channel(b, &intr->def, 1);
++      nir_def *flipped = nir_bcsel(b, nir_flt_imm(b, nir_fneg(b, nir_channel(b, scale, 1)), 0.0),
++                                   nir_fsub_imm(b, 1.0, y), y);
++      nir_def *xy = nir_vec2(b, x, flipped);
++      nir_def_rewrite_uses_after(&intr->def, xy);
++      return true;
++   }
+    case nir_intrinsic_load_first_vertex:
+       val = load_sysval(b, graphics, bit_size, vs.first_vertex);
+       break;
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/util/cache_ops_aarch64.c	2026-12-17 07:00:36.746810950 -0500
+@@ -26,12 +26,34 @@
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
++
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#ifdef __APPLE__
++   /* (HakiOS caiman) XNU does not let user code read CTR_EL0 (SCTLR_EL1.UCT is off: the read is an undefined
++    * instruction, which killed backboardd). The same fields from the kernel's hw.cachelinesize: CWG and DminLine
++    * are log2 of the line in 4-byte words. */
++   static uint32_t value;
++   if (value == 0) {
++      uint64_t line = 64;
++      size_t size = sizeof(line);
++      if (sysctlbyname("hw.cachelinesize", &line, &size, NULL, 0) != 0 || line < 16 || (line & (line - 1)))
++         line = 64;
++      uint32_t words_log2 = 0;
++      while ((4u << words_log2) < line)
++         words_log2++;
++      value = (words_log2 << 24) | (words_log2 << 16) | words_log2;
++   }
++   return value;
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/util/os_mman.h b/src/util/os_mman.h
+--- a/src/util/os_mman.h	2026-12-09 09:19:27.000000000 -0500
++++ b/src/util/os_mman.h	2026-12-17 07:00:36.781130680 -0500
+@@ -51,7 +51,19 @@
+ #endif
+ 
+ 
+-#if DETECT_OS_ANDROID && !defined(__LP64__)
++#if DETECT_OS_APPLE
++/* Darwin: the "DRM fd" of PanVK is served by a libdrm stand-in (darwin-drm) that turns the mmap offset of a buffer object into an
++ * IOConnectMapMemory64 and falls back to mmap() for every other descriptor. */
++extern void *drm_darwin_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
++extern int drm_darwin_munmap(void *addr, size_t length);
++
++#  define os_mmap(addr, length, prot, flags, fd, offset) \
++             drm_darwin_mmap(addr, length, prot, flags, fd, offset)
++
++#  define os_munmap(addr, length) \
++             drm_darwin_munmap(addr, length)
++
++#elif DETECT_OS_ANDROID && !defined(__LP64__)
+ /* 32-bit needs mmap64 for 64-bit offsets */
+ #  define os_mmap(addr, length, prot, flags, fd, offset) \
+              mmap64(addr, length, prot, flags, fd, offset)
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+--- a/src/vulkan/runtime/vk_image.c	2026-12-09 09:19:27.000000000 -0500
++++ b/src/vulkan/runtime/vk_image.c	2026-12-17 07:00:36.820598436 -0500
+@@ -23,7 +23,7 @@
+ 
+ #include "vk_image.h"
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ #include <drm-uapi/drm_fourcc.h>
+ #endif
+ 
+@@ -111,7 +111,7 @@
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+ 
+@@ -196,7 +196,7 @@
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+diff -urN -x .git -x '*.orig' -x '*.rej' -x '*.pyc' -x __pycache__ a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+--- a/src/vulkan/runtime/vk_image.h	2026-12-09 09:19:27.000000000 -0500
++++ b/src/vulkan/runtime/vk_image.h	2026-12-17 07:00:36.812702138 -0500
+@@ -80,7 +80,7 @@
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_APPLE
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's

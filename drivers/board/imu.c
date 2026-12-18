@@ -936,6 +936,51 @@ imu_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * A sensor hub's sample (zuma_aoc.c: the AoC's accelerometer and gyroscope, boot-arg usf=2), given to Darwin as the
+ * chip's own would be: MG milli-g on Darwin's axes (face up about (0, 0, -1000)), RATE milli-rad/s on them if RATED.
+ * The first one says the orientation is followed (hw.sensors.hid, hw.sensors.motion, hw.sensors.gyro as they come),
+ * unless the boot-args above keep it to the log. Called from the hub's thread only; the chip's own thread never runs
+ * where there is a hub (no "imu-*" feature on such a board).
+ */
+void hakios_imu_hub_sample(const int32_t mg[3], const int32_t rate[3], bool rated);
+void
+hakios_imu_hub_sample(const int32_t mg[3], const int32_t rate[3], bool rated)
+{
+	static bool started;
+	int now;
+
+	if (!started) {
+		started = true;
+		PE_parse_boot_argn("orientation_hid", &give_darwin, sizeof(give_darwin));
+		PE_parse_boot_argn("motion_hid", &give_motion, sizeof(give_motion));
+		PE_parse_boot_argn("gyro_hid", &give_gyro, sizeof(give_gyro));
+		sensors_accel_reset(&accel);
+		say("imu: the sensor hub's accelerometer%s: the orientation is followed from here on%s\n", rated ? " and gyroscope" : "",
+		    give_darwin ? ", and given to Darwin (hw.sensors.hid 1)" : " (orientation_hid=0: not given to Darwin)");
+		__atomic_store_n(&motion_for_darwin, give_darwin && give_motion ? 1 : 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&followed_for_darwin, give_darwin ? 1 : 0, __ATOMIC_SEQ_CST);
+	}
+	now = orient_update(&accel.orient, mg[0], mg[1], mg[2]);
+	if (now != shown_orientation) {
+		changes++;
+		say("imu: %s (%d %d %d milli-g, the hub's)\n", orientation_names[now], mg[0], mg[1], mg[2]);
+	}
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		shown_mg[i] = mg[i];
+		shown_rate[i] = rated ? rate[i] : 0;
+	}
+	shown_rate_ok = rated;
+	shown_orientation = now;
+	shown_time = mach_absolute_time();
+	shown_number = ++samples;
+	lck_spin_unlock(&shown_lock);
+	if (rated && give_darwin && give_motion && give_gyro && !__atomic_load_n(&gyro_for_darwin, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n(&gyro_for_darwin, 1, __ATOMIC_SEQ_CST);
+	}
+}
+
 void
 hakios_imu_init(void)
 {

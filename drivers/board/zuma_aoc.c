@@ -1540,26 +1540,24 @@ aoc_darwin_mic_init(void)
 #define AOC_FW_DISK_PATH        "/private/var/hakios/fw/aoc.bin"
 
 static uint8_t *
-aoc_disk_file(uint64_t *size)
+aoc_read_file(const char *path, uint64_t least, uint64_t most, uint64_t *size)
 {
-	char path[128] = AOC_FW_DISK_PATH;
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
 	struct vnode_attr attributes;
 	uint8_t *data;
 	int left = 0, error;
 
-	PE_parse_boot_argn("aoc_fw", path, sizeof(path));
 	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vnode, context) != 0) {
 		printf("zuma aoc: no %s on the disk either\n", path);
 		return NULL;
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
-	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size < AOC_AUTH_HEADER_SIZE + 0x1000 ||
-	    attributes.va_data_size > AOC_DRAM_SIZE) {
+	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size < least ||
+	    attributes.va_data_size > most) {
 		vnode_put(vnode);
-		printf("zuma aoc: %s: not a size an AoC image has\n", path);
+		printf("zuma aoc: %s: not a size such a file has\n", path);
 		return NULL;
 	}
 	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
@@ -1575,9 +1573,18 @@ aoc_disk_file(uint64_t *size)
 		kfree_data(data, attributes.va_data_size);
 		return NULL;
 	}
-	printf("zuma aoc: the firmware from the disk: %s (%llu bytes)\n", path, (uint64_t)attributes.va_data_size);
+	printf("zuma aoc: from the disk: %s (%llu bytes)\n", path, (uint64_t)attributes.va_data_size);
 	*size = attributes.va_data_size;
 	return data;
+}
+
+static uint8_t *
+aoc_disk_file(uint64_t *size)
+{
+	char path[128] = AOC_FW_DISK_PATH;
+
+	PE_parse_boot_argn("aoc_fw", path, sizeof(path));
+	return aoc_read_file(path, AOC_AUTH_HEADER_SIZE + 0x1000, AOC_DRAM_SIZE, size);
 }
 
 
@@ -1657,6 +1664,37 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_OPAQUE(_kern_hakios, OID_AUTO, aoc_motion, CTLFLAG_RD | CTLFLAG_LOCKED, &usf_motion, sizeof(usf_motion), "S",
     "the AoC's sensors, the latest: accelerometer (m/s2), light (lux), proximity");
 
+/*
+ * A float's bits times NUM over DEN, as a whole number, without floating point (the kernel is built without it):
+ * the hub's samples are IEEE 754 floats.
+ */
+static int32_t
+usf_scaled(uint32_t bits, int64_t num, int64_t den)
+{
+	int32_t exponent = (int32_t)((bits >> 23) & 0xff) - 150;
+	int64_t value;
+
+	if (((bits >> 23) & 0xff) == 0 || ((bits >> 23) & 0xff) == 0xff) {
+		return 0;               /* (zero, a denormal, an infinity or not a number: nothing a sensor says) */
+	}
+	value = (int64_t)((bits & 0x7fffff) | 0x800000) * num;
+	if (exponent >= 0) {
+		value = exponent > 8 ? INT32_MAX * den : value << exponent;
+	} else {
+		value = exponent < -62 ? 0 : value >> -exponent;
+	}
+	value /= den;
+	if (value > INT32_MAX) {
+		value = INT32_MAX;
+	}
+	return (bits >> 31) ? -(int32_t)value : (int32_t)value;
+}
+
+extern void hakios_imu_hub_sample(const int32_t mg[3], const int32_t rate[3], bool rated);
+extern void hakios_als_report(uint32_t millilux, const char *source);
+static int32_t usf_rate[3];             /* the gyroscope's latest, milli-rad/s */
+static bool usf_rated;                  /* ... once it has said one */
+
 static void
 usf_event(const uint8_t *e, uint32_t n)
 {
@@ -1668,12 +1706,29 @@ usf_event(const uint8_t *e, uint32_t n)
 		uint64_t ts = (uint64_t)usf_u32(e, 16) | (uint64_t)usf_u32(e, 20) << 32;
 
 		if (type == 1 && dlen >= 12 && n >= 36) {
+			int32_t mg[3];
+
 			memcpy(usf_motion.accel, e + 24, 12);
 			usf_motion.accel_ns = ts;
 			usf_motion.accel_seq++;
+			/* Darwin's: the same axes, gravity's pull instead of the reaction to it, in milli-g (9.80665 m/s2 a g) */
+			for (int i = 0; i < 3; i++) {
+				mg[i] = -usf_scaled(usf_u32(e, 24 + 4 * (uint32_t)i), 100000000, 980665);
+			}
+			hakios_imu_hub_sample(mg, usf_rate, usf_rated);
+		} else if (type == 2 && dlen >= 12 && n >= 36) {
+			/* (rad/s on Android's axes, which are Darwin's, the same sense of turning) */
+			for (int i = 0; i < 3; i++) {
+				usf_rate[i] = usf_scaled(usf_u32(e, 24 + 4 * (uint32_t)i), 1000, 1);
+			}
+			usf_rated = true;
 		} else if (type == 9 && dlen >= 4) {
+			int32_t mlx;
+
 			memcpy(&usf_motion.lux, e + 24, 4);
 			usf_motion.light_seq++;
+			mlx = usf_scaled(usf_u32(e, 24), 1000, 1);
+			hakios_als_report(mlx < 0 ? 0 : (uint32_t)mlx, "TMD3733");
 		} else if (type == 3 && dlen >= 4) {
 			memcpy(&usf_motion.proximity, e + 24, 4);
 			usf_motion.proximity_seq++;
@@ -1784,9 +1839,14 @@ usf_registry_push(uint8_t *buf, uint32_t cap)
 	uint8_t req[sizeof(usf_t_lookup)];
 	uint32_t in, il, st, plen, fs = 0, sent = 0, answered = 0;
 	const uint8_t *p, *file;
+	uint8_t *disk = NULL;
 	uint64_t size = 0;
 
 	file = hakios_image_file("fw", "usf-registry.bin", &size, NULL);
+	if (file == NULL) {
+		/* (the data volume's: tools/usf-registry.py makes it from the phone's own vendor scripts) */
+		file = disk = aoc_read_file("/private/var/hakios/fw/usf-registry.bin", 8, 1u << 20, &size);
+	}
 	if (file == NULL || size < 8 || memcmp(file, "HKUR0001", 8) != 0) {
 		printf("zuma aoc: usf: no fw/usf-registry.bin: the sensor core gets no registry (and knows no sensor)\n");
 		return 0;
@@ -1833,12 +1893,22 @@ usf_registry_push(uint8_t *buf, uint32_t cap)
 			const uint8_t *m = buf + 4;
 			uint32_t ml = (uint32_t)n - 4, root = usf_u32(m, 0), ka = usf_field(m, ml, root, 0);
 			if (ka && usf_u32(m, ka) == 2) {
+				uint32_t va = usf_field(m, ml, root, 1), d, dn;
+
+				if (usf_vector(m, ml, va, &d, &dn) && d + dn <= ml) {
+					uint32_t sa = usf_field(m + d, dn, usf_u32(m + d, 0), 2);
+
+					printf("zuma aoc: usf: the registry's message %u: status %u\n", sent, sa ? usf_u32(m + d, sa) : 0);
+				}
 				answered++;
 				break;
 			}
 		}
 	}
 	printf("zuma aoc: usf: the registry given to the sensor core: %u messages sent, %u answered\n", sent, answered);
+	if (disk != NULL) {
+		kfree_data(disk, size);
+	}
 	return answered;
 }
 
@@ -1850,7 +1920,7 @@ usf_probe(void)
 	uint32_t in, il, st, plen, reg = 0;
 	const uint8_t *p;
 	static const uint8_t reg_uuid[16] = { 0x6b, 0x31, 0xcb, 0xf0, 0x74, 0x4a, 0x14, 0xa1, 0xd4, 0xe8, 0xae, 0x8a, 0x3e, 0x09, 0xfc, 0x4d };
-	uint32_t ids[64], nids = 0, accel = 0, light = 0, prox = 0;
+	uint32_t ids[64], nids = 0, accel = 0, light = 0, prox = 0, gyro = 0;
 
 	sensor_power("as the probe begins", false);
 	{
@@ -1985,13 +2055,16 @@ usf_probe(void)
 			light = ids[k];
 		} else if (type == 3 && prox == 0) {
 			prox = ids[k];
+		} else if (type == 2 && gyro == 0) {
+			gyro = ids[k];
 		}
 	}
 	/* subscribe: the accelerometer at 50 a second, then light and proximity (f0 2 as the brightness sensor's; 3 if
 	   refused) */
-	const struct { uint32_t id; uint64_t period_ns; const char *what; } subs[3] = {
-		{ accel, 20000000ull, "the accelerometer" }, { light, 200000000ull, "the ambient light" }, { prox, 100000000ull, "proximity" } };
-	for (int k = 0; k < 3; k++) {
+	const struct { uint32_t id; uint64_t period_ns; const char *what; } subs[4] = {
+		{ accel, 20000000ull, "the accelerometer" }, { light, 200000000ull, "the ambient light" }, { prox, 100000000ull, "proximity" },
+		{ gyro, 20000000ull, "the gyroscope" } };
+	for (int k = 0; k < 4; k++) {
 		if (subs[k].id == 0) {
 			printf("zuma aoc: usf: %s: not in the list\n", subs[k].what);
 			continue;

@@ -106,6 +106,13 @@ typedef IOHIDEventRef (*orientation_vendor_fn)(CFAllocatorRef allocator, uint64_
     uint32_t version, const uint8_t *data, CFIndex length, uint32_t options);
 
 static orientation_event_fn orientation_event_create;
+/*
+ * Darwin 27: an orientation event made by IOHIDEventCreate and given its usage by IOHIDEventSetIntegerValue reads back
+ * 0 at 0xa0004 in locationd ("Received invalid orientation 0", CoreMotion, which takes 0x63..0x6a there); the event
+ * made by this call, with the usage, reads as it should. Used where it is there.
+ */
+typedef IOHIDEventRef (*orientation_usage_fn)(CFAllocatorRef allocator, uint64_t time, uint32_t usage, uint32_t options);
+static orientation_usage_fn orientation_usage_create;
 static orientation_vendor_fn orientation_vendor_create;
 
 /* A number the kernel says (an int sysctl), or -1 when it says none. */
@@ -143,7 +150,12 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 	for (unsigned i = 0; i < sizeof(when); i++) {
 		when[i] = (uint8_t)(stamp >> (8 * i));          /* (as the processor's own: little-endian) */
 	}
-	if ((event = orientation_event_create(NULL, HID_EVENT_ORIENTATION, stamp, 0)) == NULL) {
+	if (orientation_usage_create != NULL) {
+		event = orientation_usage_create(NULL, stamp, orientation_usage(orientation), 0);
+	} else {
+		event = orientation_event_create(NULL, HID_EVENT_ORIENTATION, stamp, 0);
+	}
+	if (event == NULL) {
 		return false;
 	}
 	if ((child = orientation_vendor_create(NULL, stamp, HID_PAGE_SENSOR_TIME, HID_USAGE_SENSOR_TIME, 0, when, sizeof(when), 0))
@@ -151,8 +163,10 @@ orientation_send(IOHIDServiceClientRef service, int orientation, uint64_t stamp)
 		CFRelease(event);
 		return false;
 	}
-	IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_KIND, ORIENTATION_KIND_USAGE);
-	IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_USAGE, (CFIndex)orientation_usage(orientation));
+	if (orientation_usage_create == NULL) {
+		IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_KIND, ORIENTATION_KIND_USAGE);
+		IOHIDEventSetIntegerValue(event, FIELD_ORIENTATION_USAGE, (CFIndex)orientation_usage(orientation));
+	}
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDEventAppendEvent(event, child, 0);
 	CFRelease(child);
@@ -190,6 +204,7 @@ orientation_service_make(IOHIDEventSystemClientRef client)
 
 	orientation_event_create = (orientation_event_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreate");
 	orientation_vendor_create = (orientation_vendor_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
+	orientation_usage_create = (orientation_usage_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
 	if (orientation_event_create == NULL || orientation_vendor_create == NULL) {
 		say("hakios: orientation: this Darwin's IOKit has no %s: no orientation service\n",
 		    orientation_event_create == NULL ? "IOHIDEventCreate" : "IOHIDEventCreateVendorDefinedEvent");

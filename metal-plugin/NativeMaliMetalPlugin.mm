@@ -1781,7 +1781,10 @@ bool clientProcess() {
         /* (HakiOS caiman) not SpringBoard or Preferences: as HakiOS found, SpringBoard (through SiriUICore) asks for pipeline libraries made for Apple GPUs and aborts */
         "PosterBoard", "WidgetRenderer_D", "AegirPoster", "KaleidoscopePoster", "CollectionsPoster", "PhotosPosterProvider", "MercuryPosterExtension",
         "GradientPosterExtension", "EmojiPosterExtension", "ExtragalacticPoster", "HelloPosterExtension",
-        "PridePosterExtension", "UnityPosterExtension", "iconservicesagent"};
+        "PridePosterExtension", "UnityPosterExtension", "iconservicesagent",
+        /* (HakiOS caiman) neither lives without a device: Weather's animated sky (VFX.framework) reads through a nil library, and the
+           App Store ends as its Search page opens */
+        "Weather", "AppStore"};
     for (const char *name : names)
         if (strcmp(getprogname(), name) == 0)
             return true;

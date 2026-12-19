@@ -140,6 +140,7 @@ bash darwin/userland/root26-darwin.sh
 | `STOREFRONT=1` | The signing library in the processes that sign, the store library (`components/apple-id/src/inject_store.c`) in `STORE_PROCS`, a stand-in for `fairplayd.H2` so that FairPlay calls fail fast instead of hanging, and sapd's boot job. |
 | `STORE_PROCS="…"` | The processes that get the store library. The default is `appstored amsaccountsd AppStore accountsd`. The Today feed also needs `jetpackassetd`, because that process fetches the packs that draw it. |
 | `STORE_CONF="K=V;…"` | The store library's switches. The script splits them at the semicolons and writes them one per line to `/var/hakios-store.conf`. |
+| `SAPD_PATH=FILE` | Where the boot job finds sapd, `/usr/local/sapd` if not set. With sapd and its `sapd-home` copied to `/var/hakios` over SSH, `SAPD_PATH=/var/hakios/sapd` needs no new system image. |
 | `STORE_FROM_VAR=1` | The store library goes in `/var/hakios` instead of `/hakios/lib`, so you can replace it over SSH between two launches of the App Store. The code is the same either way. |
 | `SIGNIN=1` | The keychain library for Apple ID sign-in (`akd`, `accountsd`). The catalog does not need it. |
 
@@ -156,6 +157,9 @@ The switches the catalog uses:
 Each process reads `/var/hakios-store.conf` only once. After you change the file, kill the processes
 that use it. launchd starts the daemons again with the new settings, and the App Store reads them the
 next time you open it.
+
+Do not kill `fairplayd.H2`. launchd waited ten minutes before it started it again, and until then the App
+Store stays on "Loading": its first request waits for that process.
 
 ## Check it on the phone
 

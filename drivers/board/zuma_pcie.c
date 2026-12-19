@@ -1001,6 +1001,15 @@ static uint64_t zp_idx_pa[4];
 
 static inline void zp_put32(volatile uint8_t *p, uint32_t v) { *(volatile uint32_t *)(void *)p = v; }
 static inline uint32_t zp_get32(volatile const uint8_t *p) { return *(volatile const uint32_t *)(const void *)p; }
+/* a completion ring's write index, then nothing after it read earlier: the items it announces may not be read before it */
+static inline uint32_t
+zp_write_index(struct zp_ring *r)
+{
+	uint32_t w = zp_get32(r->w_host) % r->items;
+
+	__asm__ volatile ("dmb osh" ::: "memory");
+	return w;
+}
 
 /* one physically contiguous piece of memory, its caches flushed, seen through a write-combined mapping from then on */
 static volatile uint8_t *
@@ -1141,7 +1150,7 @@ static void
 zp_poll_control(void)
 {
 	struct zp_ring *r = &zp_ring[ZM_CTRL_COMPLETE];
-	uint32_t w = zp_get32(r->w_host) % r->items;
+	uint32_t w = zp_write_index(r);
 
 	if (r->rd == w) {
 		return;
@@ -1207,6 +1216,26 @@ zp_poll_control(void)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+/* (zs_lock held) why the firmware is quiet, as it tells it itself */
+static void
+zp_why(void)
+{
+	/* why: the shared area's flags (0x400 trapped, 0x200 asserted), the trap record, the console's news */
+	uint32_t fl = zp_mem_rd(zp_shared), trap = zp_mem_rd(zp_shared + 4), cons = zp_mem_rd(zp_shared + 20);
+
+	printf("zpcie: firmware flags %#x trap at %#x assert line %u\n", fl, trap, zp_mem_rd(zp_shared + 16));
+	if ((fl & 0x400u) && trap >= ZN_RAM_BASE && trap < ZN_RAM_TOP - 96) {
+		for (unsigned i = 0; i < 24; i += 6) {
+			printf("zpcie: trap +%02x: %08x %08x %08x %08x %08x %08x\n", i * 4, zp_mem_rd(trap + i * 4),
+			    zp_mem_rd(trap + i * 4 + 4), zp_mem_rd(trap + i * 4 + 8), zp_mem_rd(trap + i * 4 + 12),
+			    zp_mem_rd(trap + i * 4 + 16), zp_mem_rd(trap + i * 4 + 20));
+		}
+	}
+	if (cons >= ZN_RAM_BASE && cons < ZN_RAM_TOP) {
+		zp_console(cons);
+	}
+}
+
 /* an ioctl: IN (IN_LEN bytes) sent, up to OUT_LEN bytes of the answer into OUT; the firmware's status (0: done) */
 static int
 zp_ioctl(uint32_t cmd, const void *in, uint32_t in_len, void *out, uint32_t out_len)
@@ -1258,20 +1287,7 @@ zp_ioctl(uint32_t cmd, const void *in, uint32_t in_len, void *out, uint32_t out_
 		printf("zpcie: ioctl %u: no answer in 3 s (control submit read %u of %u; completion write %u)\n", cmd,
 		    zp_get32(zp_ring[0].r_host), zp_ring[0].wr, zp_get32(zp_ring[2].w_host));
 		{
-			/* why: the shared area's flags (0x400 trapped, 0x200 asserted), the trap record, the console's news */
-			uint32_t fl = zp_mem_rd(zp_shared), trap = zp_mem_rd(zp_shared + 4), cons = zp_mem_rd(zp_shared + 20);
-
-			printf("zpcie: ioctl %u: firmware flags %#x trap at %#x assert line %u\n", cmd, fl, trap, zp_mem_rd(zp_shared + 16));
-			if ((fl & 0x400u) && trap >= ZN_RAM_BASE && trap < ZN_RAM_TOP - 96) {
-				for (unsigned i = 0; i < 24; i += 6) {
-					printf("zpcie: trap +%02x: %08x %08x %08x %08x %08x %08x\n", i * 4, zp_mem_rd(trap + i * 4),
-					    zp_mem_rd(trap + i * 4 + 4), zp_mem_rd(trap + i * 4 + 8), zp_mem_rd(trap + i * 4 + 12),
-					    zp_mem_rd(trap + i * 4 + 16), zp_mem_rd(trap + i * 4 + 20));
-				}
-			}
-			if (cons >= ZN_RAM_BASE && cons < ZN_RAM_TOP) {
-				zp_console(cons);
-			}
+			zp_why();
 		}
 		lck_mtx_unlock(&zs_lock);
 		return -997;

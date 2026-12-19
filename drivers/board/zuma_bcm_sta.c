@@ -14,6 +14,8 @@
  * Boot-args: zpcie_unit=N the interface (default 1, en1, while the USB cable's network is en0; 0 once it is not).
  */
 
+#include <sys/sysctl.h>
+
 #define ZS_RX_BUFS              1023            /* the rx post ring's 1024 items less one (zuma_pcie.c zp_ring_items) */
 #define ZS_RX_BUF               2048
 #define ZS_RX_ID                0x100u
@@ -34,7 +36,7 @@ static struct {
 	uint64_t rx_pa, tx_pa;
 	uint8_t address[6];
 	struct hakios_sta_bss bss;
-	unsigned heard_n, rx_frames, tx_frames, tx_dropped;
+	unsigned heard_n, rx_frames, tx_frames, tx_dropped, tx_done, stale;
 	bool lost_pending, link_pending, link_pending_up;
 	int join_ver;       /* the firmware's join interface ("join_ver": wl_join_version_v1_t major), -1 not said */
 } zs;
@@ -359,15 +361,21 @@ zs_poll_data(void)
 {
 	unsigned n = 0;
 	struct zp_ring *t = &zp_ring[3], *r = &zp_ring[4];
-	uint32_t w = zp_get32(t->w_host) % t->items;
+	uint32_t w = zp_write_index(t);
 
 	while (t->rd != w) {
 		volatile uint8_t *m = t->va + t->rd * t->size;
 		uint32_t id = zp_get32(m + 4) - ZS_TX_ID;
 
+		if (m[0] == 0) {
+			zs.stale++;             /* (cleared below when it was used last: the chip has not written it yet) */
+			break;
+		}
 		if (m[0] == 0x10 && id < ZS_TX_BUFS) {
+			zs.tx_done++;
 			zs.tx_busy[id / 32] &= ~(1u << (id % 32));
 		}
+		zp_put32(m, 0);
 		t->rd = (t->rd + 1) % t->items;
 		n++;
 	}
@@ -375,12 +383,16 @@ zs_poll_data(void)
 		zp_put32(t->r_host, t->rd);
 		zs_rd_doorbell(3, t->rd);
 	}
-	w = zp_get32(r->w_host) % r->items;
+	w = zp_write_index(r);
 	while (r->rd != w && zs_rxq_n < ZS_RXQ) {
 		volatile uint8_t *m = r->va + r->rd * r->size;
 		uint32_t id = zp_get32(m + 4) - ZS_RX_ID, w8 = zp_get32(m + 8), w12 = zp_get32(m + 12), w16 = zp_get32(m + 16);
 		uint32_t len = w12 >> 16, offset = w16 & 0xffff;
 
+		if (m[0] == 0) {
+			zs.stale++;
+			break;
+		}
 		if (m[0] == 0x12 && id < ZS_RX_BUFS) {
 			if ((w8 & 0xffff) != 0) {
 				len = 0;
@@ -404,6 +416,7 @@ zs_poll_data(void)
 						    w16 >> 16, src[12], src[13], len);
 					}
 					zs_rx_post(id);
+					zp_put32(m, 0);
 					r->rd = (r->rd + 1) % r->items;
 					n++;
 					continue;
@@ -422,6 +435,7 @@ zs_poll_data(void)
 			}
 			zs_rx_post(id);
 		}
+		zp_put32(m, 0);
 		r->rd = (r->rd + 1) % r->items;
 		n++;
 	}
@@ -430,6 +444,29 @@ zs_poll_data(void)
 		zs_rd_doorbell(4, r->rd);
 	}
 	return n;
+}
+
+/* every 5 s while the link is up: frames given to the chip and not one of them done since the last look */
+static void
+zs_stalled(void)
+{
+	static unsigned done_then, out_then, said;
+
+	lck_mtx_lock(&zs_lock);
+	if (zs.tx_frames != zs.tx_done && zs.tx_done == done_then && out_then != done_then && said < 3) {
+		said++;
+		printf("zpcie: station: STALLED: %u frames out, %u done\n", zs.tx_frames, zs.tx_done);
+		for (unsigned i = 0; i <= ZM_RINGS; i++) {
+			struct zp_ring *r = &zp_ring[i];
+
+			printf("zpcie: station: ring %u: ours w %u r %u, the chip's w %u r %u, of %u\n", i, r->wr, r->rd,
+			    zp_get32(r->w_host), zp_get32(r->r_host), r->items);
+		}
+		zp_why();
+	}
+	done_then = zs.tx_done;
+	out_then = zs.tx_frames;
+	lck_mtx_unlock(&zs_lock);
 }
 
 static void
@@ -457,8 +494,9 @@ zs_thread(__unused void *arg, __unused wait_result_t result)
 			nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &every);
 			if (now - said_at >= every) {
 				said_at = now;
-				printf("zpcie: station: data: flow %d, %u frames out, %u dropped, %u in\n", zs.flow_state, zs.tx_frames,
-				    zs.tx_dropped, zs.rx_frames);
+				printf("zpcie: station: data: flow %d, %u frames out (%u done), %u dropped, %u in, %u stale\n",
+				    zs.flow_state, zs.tx_frames, zs.tx_done, zs.tx_dropped, zs.rx_frames, zs.stale);
+				zs_stalled();
 			}
 		}
 		/*
@@ -807,6 +845,40 @@ static struct hakios_sta_ops zs_ops = {
 	.quality = NULL,
 };
 
+/* kern.hakios.wl_iovar="name" reads, "name=value" sets one 32-bit setting of the firmware; the answer is read back (root) */
+static char zs_iovar_said[96];
+static int
+zs_iovar_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char in[64] = { 0 }, *eq;
+	uint32_t v = 0;
+	int err, e;
+
+	err = SYSCTL_OUT(req, zs_iovar_said, strlen(zs_iovar_said) + 1);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (req->newlen >= sizeof(in) || !zs.attached) {
+		return EINVAL;
+	}
+	if ((err = SYSCTL_IN(req, in, req->newlen)) != 0) {
+		return err;
+	}
+	eq = strchr(in, '=');
+	if (eq != NULL) {
+		*eq = 0;
+		v = (uint32_t)strtoul(eq + 1, NULL, 0);
+		e = zs_int(in, v);
+	} else {
+		e = zp_iovar_get(in, &v, 4);
+	}
+	snprintf(zs_iovar_said, sizeof(zs_iovar_said), "%s %s %#x: %d", in, eq != NULL ? "set to" : "is", v, e);
+	return 0;
+}
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wl_iovar, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, zs_iovar_sysctl, "A",
+    "a setting of the Wi-Fi firmware");
+
 /* step 14: after the rings (and WLC_UP): the address, the rx buffers, the flow ring's memory, the thread, attached */
 static void
 zs_start(uint32_t shared)
@@ -858,6 +930,20 @@ zs_start(uint32_t shared)
 		    jv[4], jv[5]);
 	}
 	(void)zp_ioctl(20, &(uint32_t){ 1 }, 4, NULL, 0);      /* WLC_SET_INFRA: infrastructure */
+	{
+		/*
+		 * No A-MSDUs sent (zpcie_amsdu=1 leaves them on): with them the firmware stops itself in the middle of an upload, at
+		 * a check of its own on how many pieces one transmission has (12-19: 1.3 MB out, trap 4 at 0x3e6e2a).
+		 */
+		uint32_t amsdu = 0, is = 0;
+
+		(void)PE_parse_boot_argn("zpcie_amsdu", &amsdu, sizeof(amsdu));
+		if (amsdu == 0) {
+			int e = zs_int("amsdu", 0), e2 = zs_int("amsdu_tx", 0), g = zp_iovar_get("amsdu", &is, 4);
+
+			printf("zpcie: station: amsdu off: %d, amsdu_tx off: %d; amsdu reads %u (%d)\n", e, e2, is, g);
+		}
+	}
 	zs.radio_up = zp_ioctl(2, NULL, 0, NULL, 0) == 0;
 	zs.phase = zs.radio_up ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
 	asked = zp_mem_rd(shared + 32) >> 16;

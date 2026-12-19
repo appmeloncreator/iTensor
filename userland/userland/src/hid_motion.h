@@ -52,6 +52,8 @@
 
 #define MOTION_KERNEL_MS        100     /* how often the kernel reads the chip (drivers/board/imu.c, POLL_MS) */
 #define MOTION_LOOK_MS          50      /* how often its latest sample is looked at: twice as often */
+#define MOTION_LOOK_FAST_MS     10      /* ... and while a client asks for more than that gives (CoreMotion's fusion: every
+                                           5 or 10 ms): a sensor hub (drivers/board/zuma_aoc.c) says 50 a second */
 #define MOTION_NOT_CONFIGURED   0xffffffffLL    /* a "ReportInterval" of this or more (or below 0): nobody has said */
 
 struct motion_feed {
@@ -68,6 +70,13 @@ static inline long long
 motion_interval(long long asked)
 {
 	return asked < 0 || asked >= MOTION_NOT_CONFIGURED ? -1 : asked;
+}
+
+/* How long to wait before the next look, in microseconds, now that the service was last asked ASKED. */
+static inline unsigned
+motion_look_us(long long asked)
+{
+	return (asked > 0 && asked < MOTION_LOOK_MS * 1000 ? MOTION_LOOK_FAST_MS : MOTION_LOOK_MS) * 1000;
 }
 
 /*
@@ -222,7 +231,7 @@ motion_thread(void *client)
 				failed = true;
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		usleep(motion_look_us(asked));
 	}
 	say("hakios: motion: the kernel no longer gives the samples (%u sent): the service falls silent\n", sent);
 	return NULL;

@@ -42,6 +42,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 
+#define COMPASS_FRAME           0x90
+#include "compass_calibrated.h"
+#define LOCATIOND_COMPASS_OUT   0x100aed148ULL  /* what its compass calibrator found (24B119), unslid */
+
 extern int proc_pidpath_audittoken(audit_token_t *token, void *buffer, uint32_t buffersize);
 extern bool $s7CoreGPS11isAvailableSbyF(void) __asm__("_$s7CoreGPS11isAvailableSbyF");
 
@@ -149,6 +153,9 @@ static const struct patch patches[] = {
 	{ "bundlecheck", 0x1000578ccULL, 2, { 0xeb1602bf, 0x54000300 }, { 0xb40003a0, 0xd503201f } },
 	{ "multiconst",  0x101746fc8ULL, 1, { 0x37000128 },             { 0x14000009 } },
 	{ "legacycompass", 0x100ae9d1cULL, 1, { 0x34000160 },           { 0x1400000b } },
+	/* the compass taken down to 3.6 degrees off the vertical, not 10 (darwin/userland/motion_caps.c says why) */
+	{ "steepcompass",  0x100bf0dbcULL, 2, { 0x9000cea8, 0xbd4ab104 }, { 0x52a7b008, 0x1e270104 } },
+	{ "compassalways", 0x100c9e48cULL, 1, { 0x54ffcd61 },           { 0xd503201f } },
 	{ "fusion6",     0x1011ea958ULL, 1, { 0x37202800 },             { 0x14000003 } },
 	{ "fusion9",     0x1011ea9b8ULL, 1, { 0x37281100 },             { 0xd503201f } },
 	{ "gyroonly1",   0x1011eaaa4ULL, 1, { 0x37481100 },             { 0xd503201f } },
@@ -436,6 +443,15 @@ init(void)
 		if (fd >= 0) { dup2(fd, 2); close(fd); }
 	}
 	apply_patches();
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const struct mach_header *image = _dyld_get_image_header(i);
+
+		if (image != NULL && image->filetype == MH_EXECUTE) {
+			note("#hklocd,compass,calibrated field,%d%d", compass_calibrated_start(LOCATIOND_COMPASS_OUT +
+			    (uintptr_t)_dyld_get_image_vmaddr_slide(i)), 0);
+			break;
+		}
+	}
 	steps_start();          /* (the phone's step counter, as the sensor processor's: 8 above) */
 }
 

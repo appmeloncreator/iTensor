@@ -25,7 +25,8 @@
  *                  rates is not sent: there is nothing in it to send.
  *
  * The numbers -- the usage and the event -- are those the OnePlus Nord 2 port of iOS read out of locationd of iOS 16.7;
- * the unit and the axes are what that port gave its sensor hub's gyroscope to iOS in: radians per second, on Android's
+ * the axes are what that port gave its sensor hub's gyroscope to iOS in (the unit, radians there, is degrees per second
+ * here: gyro_send()): Android's
  * axes and with Android's signs, which for a rate are Darwin's (only the accelerometer's sign differs between the
  * two). That Darwin 26 and 27 read the same is not yet seen on ours.
  * After the idea of the OnePlus Nord 2 port's piece 0760 (frxncyyy/ios-denniz); nothing of its code is here.
@@ -84,7 +85,10 @@ gyro_kernel_sample(struct gyro_sample *s)
 static bool
 gyro_send(IOHIDServiceClientRef service, const struct gyro_sample *s)
 {
-	IOHIDEventRef event = gyro_event_create(NULL, s->time, s->mrad[0] / 1000.0, s->mrad[1] / 1000.0, s->mrad[2] / 1000.0, 0);
+	/* degrees a second: CoreMotion of iOS 27 makes radians of them (12-18: sent as radians, CMGyroData said a 57th of the
+	   sensor's rates, and the fused attitude hardly followed a turn) */
+	const double degrees = 180.0 / M_PI / 1000.0;
+	IOHIDEventRef event = gyro_event_create(NULL, s->time, s->mrad[0] * degrees, s->mrad[1] * degrees, s->mrad[2] * degrees, 0);
 
 	if (event == NULL) {
 		return false;
@@ -93,6 +97,56 @@ gyro_send(IOHIDServiceClientRef service, const struct gyro_sample *s)
 	IOHIDVirtualServiceClientDispatchEvent(service, event);
 	CFRelease(event);
 	return true;
+}
+
+/*
+ * CoreMotion's fusion turns the phone by each sample's rate times the interval it asked for, whatever the samples' times
+ * say (12-18: it asks for one every 5 ms, the hub says one every 20: the compass turned by a quarter of every turn and
+ * crept the rest of the way). So exactly one is sent for every interval asked: on the line between the kernel's two last.
+ */
+#define GYRO_FILL_MAX_US        100000  /* asked for less often than this: the kernel's own samples do */
+#define GYRO_GAP_US             250000  /* two samples further apart: not one movement, begin anew */
+
+struct gyro_fill {
+	struct gyro_sample last;        /* the kernel's sample before */
+	uint64_t sent_us;               /* the time of the last one sent */
+	bool begun;
+};
+
+/* Sends what is due up to the kernel's sample S, read at TIME_US. The number sent; -1: an event could not be made. */
+static int
+gyro_fill_send(IOHIDServiceClientRef service, struct gyro_fill *f, const struct gyro_sample *s, uint64_t time_us, uint64_t interval,
+    const mach_timebase_info_data_t *base)
+{
+	uint64_t last_us = f->last.time * base->numer / base->denom / 1000;
+	int sent = 0;
+
+	if (f->begun && s->number == f->last.number) {
+		return 0;
+	}
+	if (!f->begun || time_us <= last_us || time_us - last_us > GYRO_GAP_US || f->sent_us + GYRO_GAP_US < last_us) {
+		f->begun = true;
+		f->last = *s;
+		f->sent_us = time_us;
+		return gyro_send(service, s) ? 1 : -1;
+	}
+	while (f->sent_us + interval <= time_us) {
+		struct gyro_sample between = *s;
+		double part;
+
+		f->sent_us += interval;
+		part = f->sent_us <= last_us ? 0 : (double)(f->sent_us - last_us) / (double)(time_us - last_us);
+		between.time = f->sent_us * 1000 * base->denom / base->numer;
+		for (int a = 0; a < 3; a++) {
+			between.mrad[a] = (int)lround(f->last.mrad[a] + part * (s->mrad[a] - f->last.mrad[a]));
+		}
+		if (!gyro_send(service, &between)) {
+			return -1;
+		}
+		sent++;
+	}
+	f->last = *s;
+	return sent;
 }
 
 /* Whether the kernel still gives the gyroscope's rates to Darwin's motion stack (hw.sensors.hid, .motion and .gyro). */
@@ -112,6 +166,7 @@ gyro_thread(void *client)
 {
 	static mach_timebase_info_data_t base;
 	struct motion_feed feed = { 0 };
+	struct gyro_fill fill = { 0 };
 	struct gyro_sample sample;
 	struct service *kept = NULL;
 	IOHIDServiceClientRef service;
@@ -163,8 +218,16 @@ gyro_thread(void *client)
 			    motion_interval(asked) <= MOTION_KERNEL_MS * 1000 ? "every sample read: the kernel reads no more often" :
 			    "one at least that long after the last");
 			said = asked;
+			fill.begun = false;
 		}
-		if (motion_interval(asked) != 0 && gyro_kernel_sample(&sample) &&
+		if (motion_interval(asked) > 0 && asked <= GYRO_FILL_MAX_US) {
+			if (gyro_kernel_sample(&sample) && sample.number != 0) {
+				int n = gyro_fill_send(service, &fill, &sample, sample.time * base.numer / base.denom / 1000,
+				    (uint64_t)(asked < 1000 ? 1000 : asked), &base);
+
+				sent += n > 0 ? (unsigned)n : 0;
+			}
+		} else if (motion_interval(asked) != 0 && gyro_kernel_sample(&sample) &&
 		    motion_feed_take(&feed, sample.number, sample.time * base.numer / base.denom / 1000, asked)) {
 			if (gyro_send(service, &sample)) {
 				if (sent++ == 0) {
@@ -176,7 +239,7 @@ gyro_thread(void *client)
 				failed = true;
 			}
 		}
-		usleep(MOTION_LOOK_MS * 1000);
+		usleep(motion_look_us(asked));
 	}
 	say("hakios: gyro: the kernel no longer gives the gyroscope's rates (%u sent): the service falls silent\n", sent);
 	return NULL;

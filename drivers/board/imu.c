@@ -981,6 +981,88 @@ hakios_imu_hub_sample(const int32_t mg[3], const int32_t rate[3], bool rated)
 	}
 }
 
+/*
+ * A sensor hub's magnetometer (NT: nanotesla, on Darwin's axes) and proximity sensor, for the two services of
+ * userland/src/hid_hub.h. Called from the hub's thread only.
+ */
+static int32_t compass_nt[3], compass_there, proximity_near = -1;
+static uint32_t compass_number;
+static uint64_t compass_time, compass_read;       /* when the latest sample came; when one was last read */
+
+void hakios_imu_hub_compass(const int32_t nt[3]);
+void
+hakios_imu_hub_compass(const int32_t nt[3])
+{
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		compass_nt[i] = nt[i];
+	}
+	compass_time = mach_absolute_time();
+	compass_number++;
+	lck_spin_unlock(&shown_lock);
+	if (!compass_there) {
+		say("imu: the sensor hub's magnetometer: %d %d %d nT (hw.sensors.compass)\n", nt[0], nt[1], nt[2]);
+		__atomic_store_n(&compass_there, 1, __ATOMIC_SEQ_CST);
+	}
+}
+
+/* Whether somebody reads the compass now (hid_hub.h does only while a client of iOS asks): the hub's thread sets the
+ * magnetometer's pace by it. */
+bool hakios_imu_hub_compass_read(void);
+bool
+hakios_imu_hub_compass_read(void)
+{
+	uint64_t read = __atomic_load_n(&compass_read, __ATOMIC_RELAXED), ns;
+
+	if (read == 0) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - read, &ns);
+	return ns < 2 * NSEC_PER_SEC;
+}
+
+void hakios_imu_hub_proximity(bool near);
+void
+hakios_imu_hub_proximity(bool near)
+{
+	static unsigned said;
+
+	if (proximity_near != (near ? 1 : 0)) {
+		if (said++ < 40) {
+			say("imu: the sensor hub's proximity sensor: %s\n", near ? "near" : "far");
+		}
+		__atomic_store_n(&proximity_near, near ? 1 : 0, __ATOMIC_SEQ_CST);
+	}
+}
+
+static int
+sysctl_compass SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[96];
+	int32_t nt[3];
+	uint32_t number;
+	uint64_t time;
+
+	lck_spin_lock(&shown_lock);
+	for (unsigned i = 0; i < 3; i++) {
+		nt[i] = compass_nt[i];
+	}
+	compass_read = mach_absolute_time();
+	number = compass_number;
+	time = compass_time;
+	lck_spin_unlock(&shown_lock);
+	snprintf(text, sizeof(text), "%u %llu %d %d %d", number, time, nt[0], nt[1], nt[2]);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_DECL(_hw_sensors);
+SYSCTL_PROC(_hw_sensors, OID_AUTO, compass, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_compass, "A",
+    "the hub's magnetometer's latest sample: number, time, x y z in nanotesla");
+SYSCTL_INT(_hw_sensors, OID_AUTO, magnetic, CTLFLAG_RD | CTLFLAG_LOCKED, &compass_there, 0,
+    "1: a sensor hub's magnetometer has said a sample");
+SYSCTL_INT(_hw_sensors, OID_AUTO, proximity, CTLFLAG_RD | CTLFLAG_LOCKED, &proximity_near, 0,
+    "a sensor hub's proximity sensor: 1 near, 0 far, -1 nothing said");
+
 void
 hakios_imu_init(void)
 {

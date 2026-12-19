@@ -1691,6 +1691,9 @@ usf_scaled(uint32_t bits, int64_t num, int64_t den)
 }
 
 extern void hakios_imu_hub_sample(const int32_t mg[3], const int32_t rate[3], bool rated);
+extern void hakios_imu_hub_compass(const int32_t nt[3]);
+extern bool hakios_imu_hub_compass_read(void);
+extern void hakios_imu_hub_proximity(bool near);
 extern void hakios_als_report(uint32_t millilux, const char *source);
 static int32_t usf_rate[3];             /* the gyroscope's latest, milli-rad/s */
 static bool usf_rated;                  /* ... once it has said one */
@@ -1732,6 +1735,16 @@ usf_event(const uint8_t *e, uint32_t n)
 		} else if (type == 3 && dlen >= 4) {
 			memcpy(&usf_motion.proximity, e + 24, 4);
 			usf_motion.proximity_seq++;
+			/* (centimetres, of which the sensor says two: 0 near and 5 far) */
+			hakios_imu_hub_proximity(usf_scaled(usf_u32(e, 24), 1000, 1) < 2500);
+		} else if (type == 6 && dlen >= 12 && n >= 36) {
+			int32_t nt[3];
+
+			/* (microtesla on Android's axes, which are Darwin's) */
+			for (int i = 0; i < 3; i++) {
+				nt[i] = usf_scaled(usf_u32(e, 24 + 4 * (uint32_t)i), 1000, 1);
+			}
+			hakios_imu_hub_compass(nt);
 		}
 	}
 	if (n < 24 || usf_said >= 12) {
@@ -1803,6 +1816,32 @@ usf_request(uint8_t *req, uint32_t len, uint8_t *buf, uint32_t cap, uint32_t *in
 		}
 	}
 	return false;
+}
+
+/*
+ * Another pace for a subscription: message type 10, UsfMsgReconfigSamplingReq (its fields as Android's libusf.so reads
+ * them: 0 the subscription, 1 the period, 2 the latency, both 64-bit nanoseconds; 3 and 4 left out). The envelope is
+ * the subscribe's, with a payload of 40 bytes in place of its 64.
+ */
+#define USF_PACE_PAYLOAD        40
+static bool
+usf_pace(uint32_t sensor, uint32_t subscription, uint64_t period_ns, uint8_t *buf, uint32_t cap)
+{
+	static const uint8_t table[16] = { 16, 0, 0, 0, 0, 0, 10, 0, 24, 0, 4, 0, 8, 0, 16, 0 };
+	uint8_t req[USF_AT_COOKIE - 40 + USF_PACE_PAYLOAD], *p = req + sizeof(req) - USF_PACE_PAYLOAD;
+	uint32_t inner = sizeof(req) - 28, payload = USF_PACE_PAYLOAD, type = 10, back = 10, in = 0, il = 0;
+
+	memcpy(req, usf_t_subscribe, sizeof(req));
+	memcpy(req + 24, &inner, 4);
+	memcpy(req + USF_AT_DEST, &sensor, 4);
+	memcpy(req + USF_AT_TYPE, &type, 4);
+	memcpy(p - 4, &payload, 4);
+	memset(p, 0, USF_PACE_PAYLOAD);
+	memcpy(p, table, sizeof(table));
+	memcpy(p + 16, &back, 4);               /* (the table: where its vtable is, and the three fields) */
+	memcpy(p + 20, &subscription, 4);
+	memcpy(p + 24, &period_ns, 8);
+	return usf_request(req, sizeof(req), buf, cap, &in, &il, 200);
 }
 
 /* the answer's payload (inner field 3, itself a flatbuffer): its root table's offset in P and P's length; false if none */
@@ -1920,7 +1959,7 @@ usf_probe(void)
 	uint32_t in, il, st, plen, reg = 0;
 	const uint8_t *p;
 	static const uint8_t reg_uuid[16] = { 0x6b, 0x31, 0xcb, 0xf0, 0x74, 0x4a, 0x14, 0xa1, 0xd4, 0xe8, 0xae, 0x8a, 0x3e, 0x09, 0xfc, 0x4d };
-	uint32_t ids[64], nids = 0, accel = 0, light = 0, prox = 0, gyro = 0;
+	uint32_t ids[64], nids = 0, accel = 0, light = 0, prox = 0, gyro = 0, mag = 0;
 
 	sensor_power("as the probe begins", false);
 	{
@@ -2057,14 +2096,18 @@ usf_probe(void)
 			prox = ids[k];
 		} else if (type == 2 && gyro == 0) {
 			gyro = ids[k];
+		} else if (type == 6 && mag == 0) {
+			mag = ids[k];
 		}
 	}
 	/* subscribe: the accelerometer at 50 a second, then light and proximity (f0 2 as the brightness sensor's; 3 if
 	   refused) */
-	const struct { uint32_t id; uint64_t period_ns; const char *what; } subs[4] = {
+	const struct { uint32_t id; uint64_t period_ns; const char *what; } subs[5] = {
 		{ accel, 20000000ull, "the accelerometer" }, { light, 200000000ull, "the ambient light" }, { prox, 100000000ull, "proximity" },
-		{ gyro, 20000000ull, "the gyroscope" } };
-	for (int k = 0; k < 4; k++) {
+		{ gyro, 20000000ull, "the gyroscope" }, { mag, 200000000ull, "the magnetometer" } };
+	uint32_t mag_sub = 0;
+	bool mag_fast = false;
+	for (int k = 0; k < 5; k++) {
 		if (subs[k].id == 0) {
 			printf("zuma aoc: usf: %s: not in the list\n", subs[k].what);
 			continue;
@@ -2088,6 +2131,7 @@ usf_probe(void)
 			printf("zuma aoc: usf: %s (sensor %u) subscribed with f0 %u: %s, subscription %u, status %u\n", subs[k].what, subs[k].id, f0,
 			    answered ? "answered" : "NOT answered", sub, st);
 			if (sub != 0) {
+				mag_sub = k == 4 ? sub : mag_sub;
 				break;
 			}
 		}
@@ -2114,6 +2158,17 @@ usf_probe(void)
 			uint32_t ml = (uint32_t)n - 4, root = usf_u32(m, 0), ka = usf_field(m, ml, root, 0), va = usf_field(m, ml, root, 1), d, dn;
 			if (ka && usf_u32(m, ka) == 9 && usf_vector(m, ml, va, &d, &dn) && d + dn <= ml) {
 				usf_event(m + d, dn);
+			}
+		}
+		/* the magnetometer: 100 a second while the compass is read, 5 otherwise */
+		if (mag_sub != 0 && hakios_imu_hub_compass_read() != mag_fast) {
+			static unsigned paces;
+
+			mag_fast = !mag_fast;
+			bool answered = usf_pace(mag, mag_sub, mag_fast ? 10000000ull : 200000000ull, buf, sizeof(buf));
+			if (paces++ < 10 || !answered) {
+				printf("zuma aoc: usf: the magnetometer %s: %s\n", mag_fast ? "100 a second" : "5 a second",
+				    answered ? "answered" : "NOT answered");
 			}
 		}
 		uint64_t ns;

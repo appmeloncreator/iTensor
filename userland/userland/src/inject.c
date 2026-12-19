@@ -832,6 +832,8 @@ struct service {
 	volatile int detection_mode;    /* the proximity sensor's "DetectionMode" (0 off; 1..5 on), -1 before any */
 	volatile int modes;             /* how many times it was set */
 };
+static pthread_mutex_t last_lock = PTHREAD_MUTEX_INITIALIZER;   /* every service's "last" */
+static volatile bool orientation_opened, accelerometer_opened;  /* these two services are there (hid_hub.h waits for them) */
 
 /* The properties of a service of ours; the event server asks for them one at a time. */
 static CFTypeRef
@@ -935,9 +937,15 @@ static IOHIDEventRef
 service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, __unused uint32_t type,
     __unused IOHIDEventRef matching, __unused uint32_t options)
 {
-	IOHIDEventRef last = ((struct service *)refcon)->last;
+	IOHIDEventRef last;
 
-	return last != NULL ? (IOHIDEventRef)CFRetain(last) : NULL;
+	pthread_mutex_lock(&last_lock);
+	last = ((struct service *)refcon)->last;
+	if (last != NULL) {
+		CFRetain(last);
+	}
+	pthread_mutex_unlock(&last_lock);
+	return last;
 }
 
 static const struct virtual_service_callbacks service_callbacks = {
@@ -1000,6 +1008,12 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 		free(keys);
 		free(values);
 	}
+	if (page == 0xff00 && usage == 0x08) {
+		CFNumberRef top = number(1);    /* (the proximity sensor at the top of the display: hid_hub.h) */
+
+		CFDictionarySetValue(properties, CFSTR("Placement"), top);
+		CFRelease(top);
+	}
 	made->detection_mode = -1;
 	/* (the dictionary holds what it was given: these references are let go) */
 	CFRelease(name);
@@ -1024,6 +1038,11 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 			usleep(100000);
 		}
 		if (made->opened) {
+			if (page == 0x20 && usage == 0x8a) {
+				orientation_opened = true;
+			} else if (page == 0xff00 && usage == 0x03) {
+				accelerometer_opened = true;
+			}
 			break;
 		}
 		say("hakios: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
@@ -1191,10 +1210,15 @@ send_orientation(int orientation)
 static void
 keep_last(struct service *ours, IOHIDEventRef event)
 {
-	if (ours->last != NULL) {
-		CFRelease(ours->last);
-	}
+	IOHIDEventRef before;
+
+	pthread_mutex_lock(&last_lock);
+	before = ours->last;
 	ours->last = event;
+	pthread_mutex_unlock(&last_lock);
+	if (before != NULL) {
+		CFRelease(before);
+	}
 }
 
 /* The light: each new reading, and again once a second while a client asks for reports. */
@@ -1658,6 +1682,8 @@ micros(uint64_t absolute)
 #include "hid_motion.h"
 /* ... and the gyroscope's rates, for the same, as a third */
 #include "hid_gyro.h"
+/* (the compass and the proximity sensor of a phone with a sensor hub) */
+#include "hid_hub.h"
 
 /*
  * /dev/hakios-touch, opened for reading. One program may read it (board/input.c): while another does -- a
@@ -2022,6 +2048,7 @@ input_thread(__unused void *arg)
 		orientation_start(client);      /* (the phone's orientation, when the kernel follows it: hid_orientation.h) */
 		motion_start(client);           /* (the accelerometer's samples, when the kernel gives them: hid_motion.h) */
 		gyro_start(client);             /* (the gyroscope's rates, when the kernel gives them: hid_gyro.h) */
+		hub_start(client);              /* (a sensor hub's compass and proximity sensor: hid_hub.h) */
 		/* (boot-arg sensors=1 with a sensor hub: the motion sensors and the orientation from it, sys/board/motion.h;
 		 * beside the touches, which wait for nothing) */
 		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), client, ssc_motion_start_f);

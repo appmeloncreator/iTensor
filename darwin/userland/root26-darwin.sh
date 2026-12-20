@@ -219,11 +219,12 @@ printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 # its stages in a directory of its own inside it, HM_CACHE_DIR/UID, 0700 (hm_shared_cache_parent)
 printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
-# every application (below)
+# every application (below), @installed every one that the owner installed (the kernel tells them by their path)
 cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
+/hakios/lib/libhakios-motion.dylib @installed
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-about.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo

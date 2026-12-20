@@ -1012,7 +1012,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6724,16 +7016,154 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1027,6 +1027,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * etc/inject.conf) before it hands over to launchd. 4 KB, as init reads it: at 512 bytes a longer
 + * file was refused whole (EINVAL), no library went into any program, and without the backlight one
 + * SpringBoard died over and over.
++ *
++ * The NAME "@installed" is every application that the owner installed, by where it lies and not by its name.
 + */
 +static char exec_inject_conf[4096];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
@@ -1037,11 +1039,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +{
 +	const char *name, *p = exec_inject_conf;
 +	size_t namelen, used;
-+	bool any = false;
++	bool any = false, installed;
++	const char *path;
 +
 +	if (*p == 0 || imgp->ip_ndp == NULL) {
 +		return false;
 +	}
++	path = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++	installed = path != NULL && strnstr(path, "/containers/Bundle/Application/", MAXPATHLEN) != NULL &&
++	    strnstr(path, ".appex/", MAXPATHLEN) == NULL;
 +	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 +	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
 +	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
@@ -1067,6 +1073,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
 +			    strncmp(word, name, namelen) == 0) {
 +				matched = true;         /* this group names this program; its library is added once */
++			} else if (installed && liblen != 0 && (size_t)(p - word) == sizeof("@installed") - 1 &&
++			    strncmp(word, "@installed", sizeof("@installed") - 1) == 0) {
++				matched = true;
 +			}
 +		}
 +		if (matched && liblen != 0 && used + 1 + liblen < size) {
@@ -1158,7 +1167,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7327,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1273,7 +1282,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8327,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1321,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9327,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

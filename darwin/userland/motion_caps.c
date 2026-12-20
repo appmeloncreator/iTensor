@@ -1,6 +1,8 @@
 /*
  * CoreMotion's fused motion (CMDeviceMotion: attitude, gravity, heading) in an application, on a phone without Apple's
- * motion coprocessor. Part of libhakios-statusbar.dylib.
+ * motion coprocessor. Part of libhakios-statusbar.dylib (the system's applications), and alone libhakios-motion.dylib
+ * (the installed ones, @installed in etc/inject.conf), which links CoreMotion: a game's comes with its engine, opened
+ * after the constructors ran, and would be missed.
  *
  * CoreMotion picks its sensor fusion by what the iPhone model has (CLPlatformInfo::queryMotionCaps(), a table in its
  * code; an iPhone12,1's word is 0x49600a1bf4618b76). Three of the bits say that the coprocessor does it:

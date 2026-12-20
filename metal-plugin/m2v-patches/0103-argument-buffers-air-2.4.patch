@@ -1,0 +1,41 @@
+diff --git a/crates/metal2vulkan-air/src/abi/args.rs b/crates/metal2vulkan-air/src/abi/args.rs
+--- a/crates/metal2vulkan-air/src/abi/args.rs
++++ b/crates/metal2vulkan-air/src/abi/args.rs
+@@ -494,6 +495,14 @@ impl<'m> Cx<'m, '_> {
+                             s @ (AddrSpace::Device | AddrSpace::Constant | AddrSpace::Threadgroup),
+                         ),
+                     ) => Some(s),
++                    // An argument-buffer member from such a compiler (AIR 2.4, iOS 15: Filament's
++                    // `constant T* x [[id(n)]]` in Google Maps). Every use of the member goes by
++                    // the pointer type the shader loads, so this only labels it: what is written
++                    // is in device memory, what is only read is taken as constant.
++                    (None, None) if indirect => Some(match a.rw_access(site)? {
++                        Access::Read => AddrSpace::Constant,
++                        _ => AddrSpace::Device,
++                    }),
+                     (None, _) => {
+                         return Err(site.err(AbiError::MissingKey, Some(Key::AddressSpace.name())))
+                     }
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -80,8 +80,17 @@ pub(super) fn module(
+             .init
+             .and_then(|c| m.consts().get(c))
+             .is_some_and(|c| c.value == Const::Undef);
+-        let is_initializer =
+-            g.section == Some(Section::FcInitializer) && g.externally_initialized && undef;
++        // A compiler set to AIR 2.4 (iOS 15: Filament's in Google Maps) puts them in no section;
++        // the name is the frontend's own for these globals.
++        let named = || {
++            m.symbols()
++                .get(g.name)
++                .is_some_and(|n| n.windows(13).any(|w| w == b".MTL_FC_INIT_"))
++        };
++        let is_initializer = (g.section == Some(Section::FcInitializer)
++            || g.section.is_none() && named())
++            && g.externally_initialized
++            && undef;
+         if !is_initializer {
+             return Err(site.err(AbiError::BadValue, key));
+         }

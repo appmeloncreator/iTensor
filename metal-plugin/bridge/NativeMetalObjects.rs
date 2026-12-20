@@ -854,6 +854,183 @@ pub extern "C" fn nmb_buffer_gpu_address(buffer: *const NmbBuffer) -> u64 {
     guard(0, || Ok(get(buffer)?.0.gpu_address().0))
 }
 
+// ---- argument encoders ----
+
+pub struct NmbArgumentEncoder(std::sync::Mutex<metal2vulkan_runtime::ArgumentEncoder>);
+
+#[repr(C)]
+pub struct NmbArgument {
+    pub data_type: u64,
+    pub index: u64,
+    pub array_length: u64,
+    pub constant_block_alignment: u64,
+}
+
+fn argument_encoder(encoder: metal2vulkan_runtime::ArgumentEncoder) -> *mut NmbArgumentEncoder {
+    boxed(NmbArgumentEncoder(std::sync::Mutex::new(encoder)))
+}
+
+fn with_arguments<'a>(encoder: *mut NmbArgumentEncoder) -> Result<std::sync::MutexGuard<'a, metal2vulkan_runtime::ArgumentEncoder>, String> {
+    get(encoder)?.0.lock().map_err(|_| "argument encoder".to_string())
+}
+
+/// `newArgumentEncoderWithArguments:`.
+///
+/// # Safety
+/// `arguments` holds `count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_argument_encoder_new(device: *mut NmbDevice, arguments: *const NmbArgument, count: usize) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        if arguments.is_null() || count == 0 {
+            return Err("no arguments".into());
+        }
+        // SAFETY: the caller's contract.
+        let arguments = unsafe { std::slice::from_raw_parts(arguments, count) };
+        let mut made = Vec::with_capacity(count);
+        for a in arguments {
+            let mut d = metal2vulkan::bind::ArgumentDescriptor::new(raw::<DataType>(a.data_type, "argument data type")?, a.index as u32);
+            d.array_length = a.array_length as u32;
+            d.constant_block_alignment = a.constant_block_alignment as u32;
+            made.push(d);
+        }
+        Ok(argument_encoder(get(device)?.0.new_argument_encoder_with_arguments(&made).map_err(e("argument encoder"))?))
+    })
+}
+
+/// `newArgumentEncoderWithBufferIndex:`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_function_argument_encoder(function: *const NmbFunction, index: u32) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        Ok(argument_encoder(get(function)?.0.new_argument_encoder_with_buffer_index(index).map_err(e("argument encoder of a function"))?))
+    })
+}
+
+/// `newArgumentEncoderForBufferAtIndex:`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_nested(encoder: *mut NmbArgumentEncoder, index: u32) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        Ok(argument_encoder(with_arguments(encoder)?.new_argument_encoder_for_buffer_at_index(index).map_err(e("nested argument encoder"))?))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_release(encoder: *mut NmbArgumentEncoder) {
+    release(encoder)
+}
+
+/// `which`: 0 `encodedLength`, 1 `alignment`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_size(encoder: *mut NmbArgumentEncoder, which: u32) -> u64 {
+    guard(0, || {
+        let encoder = with_arguments(encoder)?;
+        Ok(if which == 0 { encoder.encoded_length() } else { encoder.alignment() })
+    })
+}
+
+/// `setArgumentBuffer:startOffset:arrayElement:`, element 0 for `setArgumentBuffer:offset:`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_target(encoder: *mut NmbArgumentEncoder, buffer: *mut NmbBuffer, offset: u64, element: u64) -> bool {
+    guard(false, || {
+        let buffer = optional(buffer)?.map(|b| &b.0);
+        with_arguments(encoder)?.set_argument_buffer_start_offset_array_element(buffer, offset, element as _).map_err(e("set argument buffer"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_set_buffer(encoder: *mut NmbArgumentEncoder, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
+    guard(false, || {
+        with_arguments(encoder)?.set_buffer(optional(buffer)?.map(|b| &b.0), offset, index).map_err(e("set argument: buffer"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_set_texture(encoder: *mut NmbArgumentEncoder, texture: *mut NmbTexture, index: u32) -> bool {
+    guard(false, || {
+        with_arguments(encoder)?.set_texture(optional(texture)?.map(|t| &t.0), index).map_err(e("set argument: texture"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_set_sampler(encoder: *mut NmbArgumentEncoder, sampler: *mut NmbSampler, index: u32) -> bool {
+    guard(false, || {
+        with_arguments(encoder)?.set_sampler_state(optional(sampler)?.map(|s| &s.0), index).map_err(e("set argument: sampler"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_argument_encoder_constant(encoder: *mut NmbArgumentEncoder, index: u32) -> *mut c_void {
+    guard(std::ptr::null_mut(), || Ok(with_arguments(encoder)?.constant_data(index).map_err(e("constant data"))?.as_ptr() as *mut c_void))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_resource_id(texture: *const NmbTexture) -> u64 {
+    guard(0, || Ok(get(texture)?.0.gpu_resource_id().0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_sampler_resource_id(sampler: *const NmbSampler) -> u64 {
+    guard(0, || Ok(get(sampler)?.0.gpu_resource_id().0))
+}
+
+fn usage_of(usage: u64) -> metal2vulkan::metal::ResourceUsage {
+    use metal2vulkan::metal::ResourceUsage;
+    let mut out = ResourceUsage::empty();
+    for (bit, value) in [(1, ResourceUsage::READ), (2, ResourceUsage::WRITE), (4, ResourceUsage::SAMPLE)] {
+        if usage & bit != 0 {
+            out = out.union(value);
+        }
+    }
+    out
+}
+
+fn stages_of(stages: u64) -> RenderStages {
+    let mut out = RenderStages::empty();
+    for (bit, value) in [(1, RenderStages::VERTEX), (2, RenderStages::FRAGMENT)] {
+        if stages & bit != 0 {
+            out = out.union(value);
+        }
+    }
+    out
+}
+
+/// `useResource:usage:` and `useResource:usage:stages:` (`stages` is for a render encoder): one of `buffer` and `texture`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_use_resource(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, texture: *mut NmbTexture, usage: u64, stages: u64) -> bool {
+    use metal2vulkan_runtime::ResourceRef;
+    guard(false, || {
+        let resource = match (optional(buffer)?, optional(texture)?) {
+            (Some(b), _) => ResourceRef::Buffer(&b.0),
+            (_, Some(t)) => ResourceRef::Texture(&t.0),
+            _ => return Ok(true),
+        };
+        match get_mut(encoder)? {
+            NmbEncoder::Compute(c) => c.use_resource(resource, usage_of(usage)),
+            NmbEncoder::Render(r) => r.use_resource(resource, usage_of(usage), stages_of(stages)),
+            _ => return Err("use resource: not a render or compute encoder".into()),
+        }
+        .map_err(e("use resource"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, heap: *mut NmbHeap, stages: u64) -> bool {
+    guard(false, || {
+        let heap = &get(heap)?.0;
+        match get_mut(encoder)? {
+            NmbEncoder::Compute(c) => c.use_heap(heap),
+            NmbEncoder::Render(r) => r.use_heap(heap, stages_of(stages)),
+            _ => return Err("use heap: not a render or compute encoder".into()),
+        }
+        .map_err(e("use heap"))?;
+        Ok(true)
+    })
+}
+
 // ---- heaps ----
 
 pub struct NmbHeap(Heap);

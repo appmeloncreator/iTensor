@@ -1783,8 +1783,8 @@ bool clientProcess() {
         "GradientPosterExtension", "EmojiPosterExtension", "ExtragalacticPoster", "HelloPosterExtension",
         "PridePosterExtension", "UnityPosterExtension", "iconservicesagent",
         /* (HakiOS caiman) neither lives without a device: Weather's animated sky (VFX.framework) reads through a nil library, and the
-           App Store ends as its Search page opens */
-        "Weather", "AppStore"};
+           App Store ends as its Search page opens; Apple Maps and Google Maps ("maps") draw no map at all */
+        "Weather", "AppStore", "Maps", "maps"};
     for (const char *name : names)
         if (strcmp(getprogname(), name) == 0)
             return true;

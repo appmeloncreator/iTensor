@@ -788,6 +788,8 @@ static void answerMissing(NSInvocation *invocation) {
  if(length<=sizeof zero)[invocation setReturnValue:zero];
 }
 
+static std::atomic<bool> gArgumentBuffers;   // see -[NBEncoder use:usage:stages:]
+static const NSUInteger kAllStages=3;        // vertex and fragment
 @interface NBObject : NSObject
 @property(atomic,copy) NSString *label;
 @end
@@ -1132,6 +1134,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,
 - (id<MTLTexture>)parentTexture {return _parent;}
 - (NSUInteger)rotation {return _descriptor.rotation;}
 - (NmbTexture *)sampledHandle {return _sampled?_sampled:_handle;}
+- (MTLResourceID)gpuResourceID {gArgumentBuffers=true;const uint64_t v=nmb_texture_resource_id([self sampledHandle]);MTLResourceID r;memcpy(&r,&v,sizeof r);return r;}
 - (uint32_t)swizzleKey {return _sampledKey?_sampledKey:_descriptor.swizzle?(uint32_t)_descriptor.swizzle:kDefaultSwizzle;}
 - (MTLTextureSwizzleChannels)swizzle {const uint32_t key=[self swizzleKey];MTLTextureSwizzleChannels channels;memcpy(&channels,&key,sizeof key);return channels;}
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
@@ -1871,6 +1874,7 @@ static BOOL skipPipelineLabel(NSString *label) {
  NSMutableDictionary<NSString *,NBSampler *> *_clamped;
 }
 - (void)dealloc {nmb_sampler_release(_handle);}
+- (MTLResourceID)gpuResourceID {gArgumentBuffers=true;const uint64_t v=nmb_sampler_resource_id(_handle);MTLResourceID r;memcpy(&r,&v,sizeof r);return r;}
 - (NSUInteger)pixelFormat {return MTLPixelFormatInvalid;}   // SPI: a sampler built from a plain descriptor names no format
 // This sampler with its LOD clamps replaced (a binding's lodMinClamp:lodMaxClamp:, which GFXBench's Car Chase uses): made once per pair
 // and kept, at most 64 pairs (a caller that varies them every draw starts over rather than growing without bound).
@@ -2507,6 +2511,26 @@ static bool wallpaperTexture(NBTexture *texture) {
   } else dumpLine(_commandBuffer,[where stringByAppendingString:@" nil"]);
  }
 }
+// useResource: names what the shaders reach through an argument buffer. Core Animation and others call it for resources they bind as well; only a
+// process that has made an argument encoder or read a resource's ID (gArgumentBuffers) needs it, so the rest go on paying nothing.
+- (void)use:(id)resource usage:(NSUInteger)usage stages:(NSUInteger)stages {
+ if(!resource || !gArgumentBuffers.load(std::memory_order_relaxed))return;
+ const uint64_t u=usage,s=stages;
+ if([resource isKindOfClass:[NBBuffer class]]) {
+  [_commandBuffer.resourceOwners addObject:resource];
+  ENCODE([self check:nmb_encoder_use_resource(self->_handle,[(NBBuffer *)resource handle],nullptr,u,s) what:"useResource"]);
+ } else if([resource isKindOfClass:[NBTexture class]]) {
+  [_commandBuffer.resourceOwners addObject:resource];
+  if([(NBTexture *)resource surface])[_commandBuffer noteSurface:(NBTexture *)resource];
+  ENCODE([self check:nmb_encoder_use_resource(self->_handle,nullptr,[(NBTexture *)resource sampledHandle],u,s) what:"useResource"]);
+ }
+}
+- (void)useTheHeap:(id)heap stages:(NSUInteger)stages {
+ if(!heap || !gArgumentBuffers.load(std::memory_order_relaxed) || ![heap isKindOfClass:objc_getClass("NBHeap")])return;
+ const uint64_t s=stages;NmbHeap *handle=((NmbHeap *(*)(id,SEL))objc_msgSend)(heap,@selector(handle));
+ [_commandBuffer.resourceOwners addObject:heap];
+ ENCODE([self check:nmb_encoder_use_heap(self->_handle,handle,s) what:"useHeap"]);
+}
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
@@ -2619,7 +2643,10 @@ static bool wallpaperTexture(NBTexture *texture) {
  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
  ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {(void)r;(void)u;}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self use:r usage:u stages:kAllStages];}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {for(NSUInteger i=0;i<n;i++)[self use:r[i] usage:u stages:kAllStages];}
+- (void)useHeap:(id<MTLHeap>)h {[self useTheHeap:h stages:kAllStages];}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {for(NSUInteger i=0;i<n;i++)[self useTheHeap:h[i] stages:kAllStages];}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
 @end
 
@@ -2931,7 +2958,14 @@ enum : NSUInteger {kPrimitiveLoop=5,kPrimitiveFan=6};
  if(!ci || !ib){[self.commandBuffer refuse:@"nil control point index or indirect buffer"];return;}
  [self patches:n start:0 count:0 patchIndex:pi offset:po points:ci offset:co instances:0 base:0 indirect:ib offset:io];
 }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {(void)r;(void)u;(void)s;}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {[self use:r usage:u stages:s];}
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self use:r usage:u stages:kAllStages];}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {for(NSUInteger i=0;i<n;i++)[self use:r[i] usage:u stages:kAllStages];}
+- (void)useHeap:(id<MTLHeap>)h {[self useTheHeap:h stages:kAllStages];}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {for(NSUInteger i=0;i<n;i++)[self useTheHeap:h[i] stages:kAllStages];}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {for(NSUInteger i=0;i<n;i++)[self use:r[i] usage:u stages:s];}
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {[self useTheHeap:h stages:s];}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)s {for(NSUInteger i=0;i<n;i++)[self useTheHeap:h[i] stages:s];}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
 @end
@@ -4412,10 +4446,64 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
 @protocol NBOriginalStitching
 - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
 @end
+// ---- argument encoders ----
+// The bytes go into the argument buffer at once (metal2vulkan-runtime/src/argument_encoder.rs). Filament (Google Maps) binds everything but its vertices
+// this way; without an encoder its tables were nil and its map drew nothing.
+@interface NBArgumentEncoder : NBObject
+@property(nonatomic) NmbArgumentEncoder *handle;
+@end
+static id argumentEncoder(NmbArgumentEncoder *handle,const char *what) {
+ if(!handle){NBLOG(@"native-metal: %s refused: %@",what,lastError());return nil;}
+ gArgumentBuffers=true;
+ NBArgumentEncoder *encoder=[NBArgumentEncoder new];encoder.handle=handle;return encoder;
+}
+@implementation NBArgumentEncoder
+- (void)dealloc {nmb_argument_encoder_release(_handle);}
+- (void)told:(bool)ok {
+ static std::atomic<unsigned> told;
+ if(!ok && told++<16)NBLOG(@"native-metal: argument encoder: %@",lastError());
+}
+- (NSUInteger)encodedLength {return nmb_argument_encoder_size(_handle,0);}
+- (NSUInteger)alignment {return nmb_argument_encoder_size(_handle,1);}
+- (void)setArgumentBuffer:(id)b startOffset:(NSUInteger)o arrayElement:(NSUInteger)n {
+ if(b && ![b isKindOfClass:[NBBuffer class]])b=nil;
+ [self told:nmb_argument_encoder_target(_handle,b?[(NBBuffer *)b handle]:nullptr,o,n)];
+}
+- (void)setArgumentBuffer:(id)b offset:(NSUInteger)o {[self setArgumentBuffer:b startOffset:o arrayElement:0];}
+- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+ if(b && ![b isKindOfClass:[NBBuffer class]])b=nil;
+ [self told:nmb_argument_encoder_set_buffer(_handle,b?[(NBBuffer *)b handle]:nullptr,o,(uint32_t)i)];
+}
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger [])o withRange:(NSRange)r {
+ for(NSUInteger k=0;k<r.length;k++)[self setBuffer:b[k] offset:o[k] atIndex:r.location+k];
+}
+- (void)setTexture:(id)t atIndex:(NSUInteger)i {
+ if(t && ![t isKindOfClass:[NBTexture class]])t=nil;
+ [self told:nmb_argument_encoder_set_texture(_handle,t?[(NBTexture *)t sampledHandle]:nullptr,(uint32_t)i)];
+}
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r {for(NSUInteger k=0;k<r.length;k++)[self setTexture:t[k] atIndex:r.location+k];}
+- (void)setSamplerState:(id)s atIndex:(NSUInteger)i {
+ if(s && ![s isKindOfClass:[NBSampler class]])s=nil;
+ [self told:nmb_argument_encoder_set_sampler(_handle,s?[(NBSampler *)s handle]:nullptr,(uint32_t)i)];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r {for(NSUInteger k=0;k<r.length;k++)[self setSamplerState:s[k] atIndex:r.location+k];}
+- (void *)constantDataAtIndex:(NSUInteger)i {void *at=nmb_argument_encoder_constant(_handle,(uint32_t)i);[self told:at!=nullptr];return at;}
+- (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)i {return argumentEncoder(nmb_argument_encoder_nested(_handle,(uint32_t)i),"nested argument encoder");}
+@end
+@interface NBFunction (ArgumentEncoder)
+@end
+@implementation NBFunction (ArgumentEncoder)
+- (id)newArgumentEncoderWithBufferIndex:(NSUInteger)i {return argumentEncoder(nmb_function_argument_encoder(self.handle,(uint32_t)i),"argument encoder of a function");}
+@end
 @interface NBDeviceMethods : NSObject
 @end
 @implementation NBDeviceMethods
 - (NSString *)name {return gName;}
+- (id)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+ std::vector<NmbArgument> made;made.reserve(arguments.count);
+ for(MTLArgumentDescriptor *a in arguments)made.push_back({(uint64_t)a.dataType,a.index,a.arrayLength,a.constantBlockAlignment});
+ return argumentEncoder(nmb_argument_encoder_new(gDevice,made.data(),made.size()),"argument encoder");
+}
 // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
 // shader processors count as eight cores, which only sizes MPS's kernel choices.
 - (NSUInteger)gpuCoreCount {return 8;}
@@ -5055,7 +5143,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   {"NBHeap","MTLHeap"},{"NBArgumentEncoder","MTLArgumentEncoder"},{"NBBinaryArchive","MTLBinaryArchive"}};
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];

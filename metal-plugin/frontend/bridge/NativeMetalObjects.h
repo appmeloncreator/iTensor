@@ -281,6 +281,27 @@ bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size
 bool nmb_encoder_set_texture(NmbEncoder *, uint32_t stage, NmbTexture *, uint32_t index);
 bool nmb_encoder_set_sampler(NmbEncoder *, uint32_t stage, NmbSampler *, uint32_t index);
 
+/* argument encoders: MTLDataType, argument index, array length, constant block alignment */
+typedef struct NmbArgumentEncoder NmbArgumentEncoder;
+struct NmbArgument {
+    uint64_t data_type, index, array_length, constant_block_alignment;
+};
+NmbArgumentEncoder *nmb_argument_encoder_new(NmbDevice *, const struct NmbArgument *, size_t count);
+NmbArgumentEncoder *nmb_function_argument_encoder(const NmbFunction *, uint32_t index);
+NmbArgumentEncoder *nmb_argument_encoder_nested(NmbArgumentEncoder *, uint32_t index);
+void nmb_argument_encoder_release(NmbArgumentEncoder *);
+uint64_t nmb_argument_encoder_size(NmbArgumentEncoder *, uint32_t which); /* 0 encodedLength, 1 alignment */
+bool nmb_argument_encoder_target(NmbArgumentEncoder *, NmbBuffer *, uint64_t offset, uint64_t element);
+bool nmb_argument_encoder_set_buffer(NmbArgumentEncoder *, NmbBuffer *, uint64_t offset, uint32_t index);
+bool nmb_argument_encoder_set_texture(NmbArgumentEncoder *, NmbTexture *, uint32_t index);
+bool nmb_argument_encoder_set_sampler(NmbArgumentEncoder *, NmbSampler *, uint32_t index);
+void *nmb_argument_encoder_constant(NmbArgumentEncoder *, uint32_t index);
+uint64_t nmb_texture_resource_id(const NmbTexture *);
+uint64_t nmb_sampler_resource_id(const NmbSampler *);
+/* one of buffer and texture; usage is MTLResourceUsage, stages MTLRenderStages (a render encoder's) */
+bool nmb_encoder_use_resource(NmbEncoder *, NmbBuffer *, NmbTexture *, uint64_t usage, uint64_t stages);
+bool nmb_encoder_use_heap(NmbEncoder *, NmbHeap *, uint64_t stages);
+
 bool nmb_compute_set_pipeline(NmbEncoder *, NmbComputePipeline *);
 bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t index);
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);

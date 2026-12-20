@@ -651,7 +651,10 @@ struct CsOutput {
   uint64_t statusWaitSyncPtr;
   uint32_t statusWaitSyncValue, statusScoreboards, statusBlockedReason, statusWaitSyncValueHi, reserved2[6], fault, fatal;
   uint64_t faultInfo, fatalInfo;
+  uint32_t reserved3[10], heapVtStart, heapVtEnd, reserved4, heapFragEnd;   // render passes started / tiled / drawn
+  uint64_t heapAddress;                                                     // the heap context the queue uses
 };
+static_assert(__builtin_offsetof(CsOutput, heapVtStart) == 0xc0 && __builtin_offsetof(CsOutput, heapAddress) == 0xd0, "the firmware's layout");
 struct CsgInput {
   uint32_t req, ackIrqMask, doorbellReq, csIrqAck, reserved1[4];
   uint64_t allowCompute, allowFragment;
@@ -664,7 +667,7 @@ struct RingInput { uint64_t insert, extract; };         // page 0 of the queue's
 struct RingOutput { uint64_t extract; uint32_t active; };  // page 1
 
 enum : uint32_t {
-  kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10,
+  kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10, kCsTilerOom = 1u << 26,
   kCsgStateMask = 7, kCsgStateStart = 1, kCsgStateSuspend = 2, kCsgStateResume = 3, kCsgEndpointConfig = 1u << 4,
 };
 
@@ -1491,19 +1494,22 @@ IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
 }
 
 // ---- tiler heaps (Panthor's panthor_heap.c): the firmware's tiler takes chunks from a chain whose head the heap context names, and each chunk
-// starts with a 64 byte header whose first word is the next chunk's address (page aligned) ORed with its size in 4 KiB pages. Only the chunks
-// made at creation exist: when they run out the firmware reports an out-of-memory exception that nobody handles yet (needs interrupts).
+// starts with a 64 byte header whose first word is the next chunk's address (page aligned) ORed with its size in 4 KiB pages. When the
+// chunks made at creation run out the firmware stops the queue and asks for another (tilerOomScan below).
 // The context pool and the chunks live in the address space's kernel region, mapped write-back like Panthor's kernel buffer objects.
 struct Heap {
   bool used;
   Ctx *ctx;
   void *owner;
   uint32_t chunkSize, chunkCount, maxChunks;
+  uint32_t chunkRoom;   // the length of the two arrays: what the heap may grow to
+  bool toldFull;
   Bo **chunks;
   uint64_t *chunkVa;
   uint64_t ctxVa;
 };
 constexpr unsigned kMaxHeaps = 64;
+constexpr uint32_t kMaxHeapChunks = 64;
 Heap gHeap[kMaxHeaps];
 
 uint64_t ctxKernelVaAligned(Ctx &c, size_t size, uint64_t align) {
@@ -1525,8 +1531,8 @@ void heapFree(Heap &h) {
     vmUnmap(h.ctx->pt, h.chunkVa[i], h.chunks[i]->size);
     boRelease(h.chunks[i]);
   }
-  if (h.chunks) IODelete(h.chunks, Bo *, h.chunkCount);
-  if (h.chunkVa) IODeleteData(h.chunkVa, uint64_t, h.chunkCount);
+  if (h.chunks) IODelete(h.chunks, Bo *, h.chunkRoom);
+  if (h.chunkVa) IODeleteData(h.chunkVa, uint64_t, h.chunkRoom);
   memset(&h, 0, sizeof h);
 }
 
@@ -1566,10 +1572,12 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   Heap &h = gHeap[slot];
   memset(&h, 0, sizeof h);
   h.ctx = &c; h.owner = owner; h.chunkSize = chunkSize; h.maxChunks = maxChunks;
-  h.chunks = IONewZero(Bo *, initialChunks);
-  h.chunkVa = IONewZeroData(uint64_t, initialChunks);
+  h.chunkRoom = maxChunks < kMaxHeapChunks ? maxChunks : kMaxHeapChunks;
+  if (h.chunkRoom < initialChunks) h.chunkRoom = initialChunks;
+  h.chunks = IONewZero(Bo *, h.chunkRoom);
+  h.chunkVa = IONewZeroData(uint64_t, h.chunkRoom);
   h.used = true;
-  if (!h.chunks || !h.chunkVa) { h.chunkCount = initialChunks; heapFree(h); return -1; }
+  if (!h.chunks || !h.chunkVa) { heapFree(h); return -1; }   // (chunkCount is still 0)
   h.chunkCount = initialChunks;
   uint64_t previous = 0;
   for (uint32_t i = 0; i < initialChunks; ++i) {
@@ -2197,6 +2205,95 @@ out:
 }
 
 IOLock *gLock;   // the driver's state is global and single threaded: every user client call takes it (waiting for a fence does not)
+
+// ---- A tiler heap that runs out (Panthor's group_process_tiler_oom and panthor_heap_grow). The firmware raises the queue's TILER_OOM event (its ack bit
+// differs from the request bit) and the queue stands still until it is given a chunk; every process that waits for its picture, the window server first,
+// stands still with it. Seen with Maps on the Pixel 9 Pro (2026-12-19): five chunks of 2 MiB were not enough for a map, and the screen stayed black.
+// The answer is one more chunk, its header's link 0, as heap_start and heap_end, the event acknowledged and the queue's doorbell rung. At the heap's
+// most it is 0: the firmware then runs the queue's own handler, or waits for passes in flight to give chunks back.
+// Nothing here takes the GPU's interrupt, so a thread looks every millisecond while a group has work, and sleeps until the next submit when none has.
+uint64_t heapGrow(const Ctx *ctx, uint64_t ctxVa) {
+  for (unsigned i = 0; i < kMaxHeaps; ++i) {
+    Heap &h = gHeap[i];
+    if (!h.used || h.ctx != ctx || h.ctxVa != ctxVa) continue;
+    if (h.chunkCount >= h.chunkRoom) {
+      if (!h.toldFull) printf("mali: tiler heap %u: full at %u chunks of %#x, no more given\n", i, h.chunkCount, h.chunkSize);
+      h.toldFull = true;
+      return 0;
+    }
+    Bo *bo = boCreate(h.chunkSize, nullptr);
+    if (!bo) { printf("mali: tiler heap %u: no memory for chunk %u\n", i, h.chunkCount); return 0; }
+    const uint64_t va = ctxKernelVaAligned(*h.ctx, h.chunkSize, h.chunkSize >= 0x200000 ? 0x200000 : 0x1000);
+    if (!ctxMapKernelBo(*h.ctx, bo, va, kLeafCached)) { boRelease(bo); printf("mali: tiler heap %u: chunk %u would not map\n", i, h.chunkCount); return 0; }
+    h.chunks[h.chunkCount] = bo; h.chunkVa[h.chunkCount] = va;
+    ++h.chunkCount;
+    __asm__ volatile("dsb sy" ::: "memory");
+    static unsigned told;
+    if (told++ < 64) printf("mali: tiler heap %u (AS%u): grown to %u chunks of %#x\n", i, h.ctx->as, h.chunkCount, h.chunkSize);
+    return (va & ~0xfffull) | (h.chunkSize >> 12);
+  }
+  static unsigned none;
+  if (none++ < 8) printf("mali: tiler out of memory for the heap context %#llx, which is none of ours\n", static_cast<unsigned long long>(ctxVa));
+  return 0;
+}
+
+// With gLock held: answer every queue that asks. True: some group in a slot still has work.
+bool tilerOomScan() {
+  bool work = false;
+  for (unsigned slot = 0; slot < kMaxGroups; ++slot) {
+    Group *g = gSlotGroup[slot];
+    SlotView s;
+    if (!g || !g->ctx || !slotView(slot, s)) continue;
+    uint32_t answered = 0;
+    for (unsigned q = 0; q < g->queues; ++q) {
+      if (*reinterpret_cast<volatile uint64_t *>(g->sync.kva + q * 16) < g->q[q].seqno) work = true;
+      CsView c;
+      if (!csView(s, q, c) || !((c.in->req ^ c.out->ack) & kCsTilerOom)) continue;
+      __asm__ volatile("dsb sy" ::: "memory");   // (the heap's address after the event that announces it)
+      const uint64_t chunk = heapGrow(g->ctx, c.out->heapAddress);
+      c.in->heapStart = chunk;
+      c.in->heapEnd = chunk;
+      __asm__ volatile("dsb sy" ::: "memory");
+      c.in->req = (c.in->req & ~kCsTilerOom) | (c.out->ack & kCsTilerOom);
+      answered |= 1u << q;
+    }
+    if (!answered) continue;
+    s.in->csIrqAck = s.out->csIrqReq;
+    s.in->doorbellReq = (s.in->doorbellReq & ~answered) | ((~s.out->doorbellAck) & answered);
+    __asm__ volatile("dsb sy" ::: "memory");
+    ringGlobalDoorbell(slot);
+  }
+  return work;
+}
+
+bool gOomAsleep;
+void tilerOomMain(void *, wait_result_t) {
+  IOLockLock(gLock);
+  for (;;) {
+    if (tilerOomScan()) {
+      IOLockUnlock(gLock);
+      IOSleep(1);
+      IOLockLock(gLock);
+    } else {
+      gOomAsleep = true;
+      IOLockSleep(gLock, &gOomAsleep, THREAD_UNINT);   // (until oomWatch)
+      gOomAsleep = false;
+    }
+  }
+}
+// With gLock held, after a submit.
+void oomWatch() {
+  static bool started;
+  if (!started) {
+    thread_t thread;
+    started = true;
+    if (kernel_thread_start(&tilerOomMain, nullptr, &thread) != KERN_SUCCESS) printf("mali: no thread for the tiler heaps\n");
+    else thread_deallocate(thread);
+  } else if (gOomAsleep) {
+    gOomAsleep = false;
+    IOLockWakeup(gLock, &gOomAsleep, true);
+  }
+}
 
 // caiman: what kmali_stop's summary line reports (mali_summary())
 const char *gSumStage = "not started";
@@ -2910,6 +3007,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       if (act > 0) return kIOReturnNotReady;   // every slot has a busy group in it: externalMethod waits and calls again
       if (act < 0) return kIOReturnNoResources;
       if (!groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno)) return kIOReturnNoSpace;
+      oomWatch();
       ++boSubmits;
       boTraceFlush();
       if (strcmp(ownerName, "backboardd") == 0) __atomic_add_fetch(&gRenderSubmits, 1, __ATOMIC_RELEASE);

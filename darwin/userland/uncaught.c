@@ -98,6 +98,46 @@ file_url_with_path(id self, SEL selector, id path, BOOL is_directory)
 	return original_file_url(self, selector, path, is_directory);
 }
 
+/*
+ * Apple Maps' search page: a place's photo is a HEIC picture, MapKit decodes it and puts the result in an NSCache,
+ * and where the decode gives nothing (this phone has no HEVC decoder in hardware) -setObject:forKey:cost: throws
+ * "attempt to insert nil value" and the application ends. A nil object is not cached, which is what an absent
+ * entry means anyway. As above, no correct caller passes nil.
+ */
+static void (*original_cache_set_cost)(id, SEL, id, id, unsigned long);
+static void (*original_cache_set)(id, SEL, id, id);
+
+static int
+cache_nil(id object)
+{
+	static int told;
+
+	if (object != nil) {
+		return 0;
+	}
+	if (!told) {
+		told = 1;
+		say("hakios: %s: a nil object for an NSCache left out, not an exception\n", getprogname());
+	}
+	return 1;
+}
+
+static void
+cache_set_cost(id self, SEL selector, id object, id key, unsigned long cost)
+{
+	if (!cache_nil(object)) {
+		original_cache_set_cost(self, selector, object, key, cost);
+	}
+}
+
+static void
+cache_set(id self, SEL selector, id object, id key)
+{
+	if (!cache_nil(object)) {
+		original_cache_set(self, selector, object, key);
+	}
+}
+
 __attribute__((constructor))
 static void
 uncaught_init(void)
@@ -109,5 +149,16 @@ uncaught_init(void)
 	if (m != NULL) {
 		original_file_url = (id (*)(id, SEL, id, BOOL))method_getImplementation(m);
 		method_setImplementation(m, (IMP)file_url_with_path);
+	}
+	Class cache = objc_getClass("NSCache");
+	m = cache != Nil ? class_getInstanceMethod(cache, sel_registerName("setObject:forKey:cost:")) : NULL;
+	if (m != NULL) {
+		original_cache_set_cost = (void (*)(id, SEL, id, id, unsigned long))method_getImplementation(m);
+		method_setImplementation(m, (IMP)cache_set_cost);
+	}
+	m = cache != Nil ? class_getInstanceMethod(cache, sel_registerName("setObject:forKey:")) : NULL;
+	if (m != NULL) {
+		original_cache_set = (void (*)(id, SEL, id, id))method_getImplementation(m);
+		method_setImplementation(m, (IMP)cache_set);
 	}
 }

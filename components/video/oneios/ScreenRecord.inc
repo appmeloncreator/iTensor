@@ -36,6 +36,9 @@
 //   "OneiOS screenrec: N copies, last M us, average A us, failed F; of the average: waits W us, locks L us, copy C us; this recording: K copies in T ms (R a second)"   every 600 copies
 //   "OneiOS screenrec: cannot copy 'FMT' -> 'FMT' (...)"               once per pair of formats it does not do
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -162,11 +165,107 @@ static inline uint16_t to10(int v, bool full) { return (uint16_t)((full ? (v << 
 
 // Copies src's rectangle s into dst's rectangle d (both already clipped to their surfaces). false: a format it does not do
 // or no scratch memory. scratch: 2 * 4 * d.w bytes plus d.w size_t (scratchBytes).
-static inline size_t scratchBytes(Rect d) { return 8 * d.w + sizeof(size_t) * d.w; }
+static const size_t kFastWidth = 4096;                     // the widest source copyFast takes
+static inline size_t scratchBytes(Rect d) { return 8 * d.w + sizeof(size_t) * d.w + 8 * (d.w + 16) + 4 * (kFastWidth + 16) + 64; }
+
+#if defined(__ARM_NEON)
+// (HakiOS) BGRA to 8-bit NV12 with a linear filter, 16 pixels at a time: about a fifth of the time of the loops below, which
+// take the nearest pixel.
+static void copyFast(const Image &src, Rect s, const Image &dst, Rect d, uint8_t *scratch, size_t y0, size_t y1) {
+    uint8_t *rows[2] = {scratch, scratch + 4 * d.w};                        // two rows of the destination's width, BGRA
+    uint32_t *at = (uint32_t *)(scratch + 8 * d.w + sizeof(size_t) * d.w);  // the left of a column's two pixels, in bytes
+    uint8_t *weight = (uint8_t *)(at + d.w + 16), *line = weight + 4 * (d.w + 16);
+    for (size_t dx = 0; dx < d.w; dx++) {
+        int64_t x = (int64_t)(((2 * dx + 1) * s.w * 128) / (2 * d.w)) - 64;
+        if (x < 0) x = 0;
+        if (x > (int64_t)(s.w - 2) * 128 + 127) x = (int64_t)(s.w - 2) * 128 + 127;
+        at[dx] = (uint32_t)(x >> 7) * 4;
+        memset(weight + 4 * dx, (int)(x & 127), 4);
+    }
+    const bool full = dst.format == k420f;
+    const uint8x8_t yr = vdup_n_u8(full ? 54 : 47), yg = vdup_n_u8(full ? 183 : 157), yb = vdup_n_u8(full ? 19 : 16);
+    const uint8x16_t black = vdupq_n_u8(full ? 0 : 16);
+    const int16_t c[6] = {(int16_t)(full ? -29 : -26), (int16_t)(full ? -99 : -86), (int16_t)(full ? 128 : 112),
+                          (int16_t)(full ? 128 : 112), (int16_t)(full ? -116 : -102), (int16_t)(full ? -12 : -10)};
+    const size_t w16 = d.w & ~(size_t)15;
+    for (size_t dy = y0; dy < y1; dy += 2) {
+        const size_t n = dy + 1 < y1 ? 2 : 1;
+        for (size_t j = 0; j < n; j++) {
+            int64_t y = (int64_t)(((2 * (dy + j) + 1) * s.h * 128) / (2 * d.h)) - 64;
+            if (y < 0) y = 0;
+            if (y > (int64_t)(s.h - 2) * 128 + 127) y = (int64_t)(s.h - 2) * 128 + 127;
+            const uint8_t *above = src.plane[0].base + (s.y + (size_t)(y >> 7)) * src.plane[0].stride + s.x * 4;
+            const uint8_t *below = above + src.plane[0].stride;
+            const uint8x8_t wb = vdup_n_u8((uint8_t)(y & 127)), wa = vdup_n_u8((uint8_t)(128 - (y & 127)));
+            size_t i = 0;
+            for (; i + 16 <= 4 * s.w; i += 16) {
+                const uint8x16_t p = vld1q_u8(above + i), q = vld1q_u8(below + i);
+                const uint16x8_t l = vmlal_u8(vmull_u8(vget_low_u8(p), wa), vget_low_u8(q), wb);
+                const uint16x8_t h = vmlal_u8(vmull_u8(vget_high_u8(p), wa), vget_high_u8(q), wb);
+                vst1q_u8(line + i, vcombine_u8(vrshrn_n_u16(l, 7), vrshrn_n_u16(h, 7)));
+            }
+            for (; i < 4 * s.w; i++) line[i] = (uint8_t)((above[i] * (128 - (y & 127)) + below[i] * (y & 127) + 64) >> 7);
+            uint8_t *out = rows[j];
+            size_t dx = 0;
+            for (; dx + 4 <= d.w; dx += 4) {
+                const uint32x4_t p = vreinterpretq_u32_u8(vcombine_u8(vld1_u8(line + at[dx]), vld1_u8(line + at[dx + 1])));
+                const uint32x4_t q = vreinterpretq_u32_u8(vcombine_u8(vld1_u8(line + at[dx + 2]), vld1_u8(line + at[dx + 3])));
+                const uint8x16_t left = vreinterpretq_u8_u32(vuzp1q_u32(p, q)), right = vreinterpretq_u8_u32(vuzp2q_u32(p, q));
+                const uint8x16_t wr = vld1q_u8(weight + 4 * dx), wl = vsubq_u8(vdupq_n_u8(128), wr);
+                const uint16x8_t l = vmlal_u8(vmull_u8(vget_low_u8(left), vget_low_u8(wl)), vget_low_u8(right), vget_low_u8(wr));
+                const uint16x8_t h = vmlal_u8(vmull_u8(vget_high_u8(left), vget_high_u8(wl)), vget_high_u8(right), vget_high_u8(wr));
+                vst1q_u8(out + 4 * dx, vcombine_u8(vrshrn_n_u16(l, 7), vrshrn_n_u16(h, 7)));
+            }
+            for (; dx < d.w; dx++)
+                for (int k = 0; k < 4; k++)
+                    out[4 * dx + k] = (uint8_t)((line[at[dx] + k] * (128 - weight[4 * dx]) + line[at[dx] + 4 + k] * weight[4 * dx] + 64) >> 7);
+        }
+        const uint8_t *r0 = rows[0], *r1 = n == 2 ? rows[1] : rows[0];
+        uint8_t *o0 = dst.plane[0].base + (d.y + dy) * dst.plane[0].stride + d.x;
+        uint8_t *o1 = n == 2 ? o0 + dst.plane[0].stride : o0;
+        uint8_t *oc = dst.plane[1].base + (d.y + dy) / 2 * dst.plane[1].stride + (d.x & ~(size_t)1);
+        for (size_t dx = 0; dx < w16; dx += 16) {
+            const uint8x16x4_t p = vld4q_u8(r0 + 4 * dx), q = vld4q_u8(r1 + 4 * dx);
+            for (int j = 0; j < 2; j++) {
+                const uint8x16x4_t &v = j ? q : p;
+                const uint16x8_t l = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(v.val[2]), yr), vget_low_u8(v.val[1]), yg), vget_low_u8(v.val[0]), yb);
+                const uint16x8_t h = vmlal_u8(vmlal_u8(vmull_u8(vget_high_u8(v.val[2]), yr), vget_high_u8(v.val[1]), yg), vget_high_u8(v.val[0]), yb);
+                vst1q_u8((j ? o1 : o0) + dx, vaddq_u8(vcombine_u8(vrshrn_n_u16(l, 8), vrshrn_n_u16(h, 8)), black));
+            }
+            int16x8_t m[3];
+            for (int k = 0; k < 3; k++) m[k] = vreinterpretq_s16_u16(vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(p.val[k]), q.val[k]), 2));
+            const int16x8_t cb = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(m[2], c[0]), m[1], c[1]), m[0], c[2]);
+            const int16x8_t cr = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(m[2], c[3]), m[1], c[4]), m[0], c[5]);
+            uint8x8x2_t uv;
+            uv.val[0] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(cb, 8), vdupq_n_s16(128)));
+            uv.val[1] = vqmovun_s16(vaddq_s16(vrshrq_n_s16(cr, 8), vdupq_n_s16(128)));
+            vst2_u8(oc + dx, uv);
+        }
+        for (size_t dx = w16; dx < d.w; dx++) {
+            o0[dx] = (uint8_t)lumaOf(r0[4 * dx + 2], r0[4 * dx + 1], r0[4 * dx], full);
+            o1[dx] = (uint8_t)lumaOf(r1[4 * dx + 2], r1[4 * dx + 1], r1[4 * dx], full);
+            if (dx & 1) continue;
+            const size_t i = 4 * dx, k = dx + 1 < d.w ? i + 4 : i;
+            int cb, cr;
+            chromaOf(r0[i + 2] + r0[k + 2] + r1[i + 2] + r1[k + 2], r0[i + 1] + r0[k + 1] + r1[i + 1] + r1[k + 1],
+                     r0[i] + r0[k] + r1[i] + r1[k], full, cb, cr);
+            oc[dx] = (uint8_t)cb; oc[dx + 1] = (uint8_t)cr;
+        }
+    }
+}
+#endif
+
 // Rows [y0, y1) of the destination rectangle only (y0 even), so that bands can run on several threads.
 static bool copyRect(const Image &src, Rect s, const Image &dst, Rect d, uint8_t *scratch, size_t y0 = 0, size_t y1 = SIZE_MAX) {
     if (!srcSupported(src.format) || !dstSupported(dst.format) || !s.w || !s.h || !d.w || !d.h || (y0 & 1)) return false;
     if (y1 > d.h) y1 = d.h;
+#if defined(__ARM_NEON)
+    if (src.format == kBGRA && (dst.format == k420f || dst.format == k420v) && dst.planes >= 2 && s.w >= 2 && s.h >= 2 && s.w <= kFastWidth &&
+        !(d.x & 1) && !(d.y & 1)) {
+        copyFast(src, s, dst, d, scratch, y0, y1);
+        return true;
+    }
+#endif
     uint8_t *row0 = scratch, *row1 = scratch + 4 * d.w;
     const RowFetcher fetch(src, s, d, (size_t *)(scratch + 8 * d.w));
     if (dst.format == kBGRA) {
@@ -478,10 +577,8 @@ static void refusedOnce(uint32_t sf, uint32_t df, const char *why) {
     os_log(OS_LOG_DEFAULT, "OneiOS screenrec: cannot copy '%{public}s' -> '%{public}s' (%{public}s)", a, b, why);
 }
 
-// int32_t IOSurfaceAcceleratorTransformSurface(IOSurfaceAcceleratorRef, IOSurfaceRef src, IOSurfaceRef dst,
-//     CFDictionaryRef options, const TransformRects *rects, const Completion *completion, void *, void *)
-static int32_t transformSurface(const void *ref, SurfaceRef src, SurfaceRef dst, CFDictionaryRef options,
-                                const TransformRects *rects, const Completion *completion, void *, void *) {
+static int32_t transformNow(const void *ref, SurfaceRef src, SurfaceRef dst, CFDictionaryRef options,
+                                const TransformRects *rects, const Completion *completion, bool held) {
     Accel *a = accelOf(ref);
     if (!a || !src || !dst) return kIOReturnBadArgument_;
     const uint64_t t0 = mach_absolute_time();
@@ -500,7 +597,7 @@ static int32_t transformSurface(const void *ref, SurfaceRef src, SurfaceRef dst,
         refusedOnce(sf, df, "rectangle outside the surfaces");
         status = kIOReturnBadArgument_;
     } else if (S.lock(src, 1 /* kIOSurfaceLockReadOnly */, nullptr) == 0) {
-        if (S.lock(dst, 0, nullptr) == 0) {
+        if (held || S.lock(dst, 0, nullptr) == 0) {
             t1b = mach_absolute_time();
             void *sb[2] = {S.baseAddress(src), nullptr}, *db[2] = {S.baseAddress(dst), nullptr};
             if (S.planeCount(src)) sb[0] = S.baseAddressOfPlane(src, 0);
@@ -531,7 +628,7 @@ static int32_t transformSurface(const void *ref, SurfaceRef src, SurfaceRef dst,
                 }
                 pthread_mutex_unlock(&a->copying);
             }
-            S.unlock(dst, 0, nullptr);
+            if (!held) S.unlock(dst, 0, nullptr);
         }
         S.unlock(src, 1, nullptr);
     }
@@ -571,6 +668,39 @@ static int32_t transformSurface(const void *ref, SurfaceRef src, SurfaceRef dst,
     if (status == kIOReturnSuccess_ && completion && completion->func && !flag(options, keySkipAsync))
         if (!queueCompletion(a, *completion, status)) completion->func(completion->refcon, status, completion->info);
     return status;
+}
+
+// int32_t IOSurfaceAcceleratorTransformSurface(IOSurfaceAcceleratorRef, IOSurfaceRef src, IOSurfaceRef dst,
+//     CFDictionaryRef options, const TransformRects *rects, const Completion *completion, void *, void *)// (HakiOS) The copy waits for the GPU to finish the frame, about 6 ms in which QuartzCore's display thread would stand still,
+// so it is done on a queue of its own and QuartzCore is told at once that it is done. Who reads the copy is held off by the
+// write lock taken here: the kernel keeps the video daemon's read lock waiting until it is gone (MiniIOSurface.cpp,
+// surfaceWaitForWriter). One copy at a time: the next one waits for the last, so a frame's buffer is not drawn again under it.
+static int32_t transformSurface(const void *ref, SurfaceRef src, SurfaceRef dst, CFDictionaryRef options,
+                                const TransformRects *rects, const Completion *completion, void *, void *) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("hakios.screenrec.copy", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    });
+    if (!accelOf(ref) || !src || !dst) return kIOReturnBadArgument_;
+    dispatch_sync(queue, ^{});
+    Rect rs, rd;
+    if ((completion && completion->func) || !srcSupported(S.pixelFormat(src)) || !dstSupported(S.pixelFormat(dst)) ||
+        !rectsFor(rects, S.width(src), S.height(src), S.width(dst), S.height(dst), rs, rd) || S.lock(dst, 0, nullptr) != 0)
+        return transformNow(ref, src, dst, options, rects, completion, false);
+    __block TransformRects where = {};
+    const bool some = rects != nullptr;
+    if (some) where = *rects;
+    CFRetain((CFTypeRef)src); CFRetain((CFTypeRef)dst); CFRetain((CFTypeRef)ref);
+    if (options) CFRetain(options);
+    dispatch_async(queue, ^{
+        const TransformRects r = where;
+        transformNow(ref, src, dst, options, some ? &r : nullptr, nullptr, true);
+        S.unlock(dst, 0, nullptr);
+        if (options) CFRelease(options);
+        CFRelease((CFTypeRef)src); CFRelease((CFTypeRef)dst); CFRelease((CFTypeRef)ref);
+    });
+    return kIOReturnSuccess_;
 }
 
 // The framework's other entries that take an accelerator: never Apple's code with our object.

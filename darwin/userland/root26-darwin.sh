@@ -231,6 +231,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-register.dylib trollstorehelper Filza FilzaHelper TrollStore TrollStoreLite
 /hakios/lib/libhakios-screenrec.dylib backboardd
 /hakios/lib/libhakios-videocodec.dylib videocodecd
+/hakios/lib/libhakios-mfc.dylib mediaplaybackd videocodecd
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)

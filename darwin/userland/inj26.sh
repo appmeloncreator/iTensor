@@ -73,6 +73,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework 
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-motion.dylib -framework CoreFoundation -framework CoreMotion -lobjc -o "$O/libhakios-motion.dylib" "$RN/userland/motion_caps.c"
 # HEVC encoding in software: components/video/inject_videocodec.c, in videocodecd
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-videocodec.dylib -framework CoreFoundation -o "$O/libhakios-videocodec.dylib" "$RN/../components/video/inject_videocodec.c"
+# H.264 encoding by the Tensor G4's encoder: components/video/inject_mfc.c, where VideoToolbox's sessions run
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-mfc.dylib -framework CoreFoundation -framework CoreMedia -framework CoreVideo -o "$O/libhakios-mfc.dylib" "$RN/../components/video/inject_mfc.c"
 # screen recording: the virtual display and a stand-in for the scaler, in backboardd (components/video/screen_record.mm)
 ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fobjc-arc -fvisibility=hidden -dynamiclib -install_name /hakios/lib/libhakios-screenrec.dylib \
 	-framework CoreFoundation -lobjc -o "$O/libhakios-screenrec.dylib" "$RN/../components/video/screen_record.mm"

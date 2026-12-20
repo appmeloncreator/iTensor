@@ -636,6 +636,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `mfc` | mfc=N (caiman, drivers/board/zuma_mfc.c) the video encoder: 0 (default) off; 1 /dev/hakios-mfc, H.264 in hardware for VideoToolbox (components/video/inject_mfc.c; firmware /private/var/hakios/fw/mfc_fw.bin); 9 the same with the developer's calls, root's. |
 | `zpcie_unit` | Boot-args: zpcie_unit=N the interface (default 1, en1, while the USB cable's network is en0; 0 once it is not). |
 
 ### `bsd/dev/board/zuma_bt.c`

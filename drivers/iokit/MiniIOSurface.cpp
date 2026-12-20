@@ -1555,9 +1555,13 @@ IOSurfaceRootUserClient::dropRef(struct minisurf_client_ref * ref)
 	MiniIOSurface * s = ref->surface;
 
 	if (ref->writers != 0) {
-		IOLockLock(s->snapshotLock);
+		if (s->snapshotLock != NULL) {
+			IOLockLock(s->snapshotLock);
+		}
 		s->writers -= ref->writers;
-		IOLockUnlock(s->snapshotLock);
+		if (s->snapshotLock != NULL) {
+			IOLockUnlock(s->snapshotLock);
+		}
 	}
 	for (unsigned c = 0; c < 2; c++) {
 		s->useCount[c] -= ref->use[c];
@@ -2996,13 +3000,13 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 			MiniIOSurface * s = ref->surface;
 			if (s->snapshotLock != NULL) {
 				IOLockLock(s->snapshotLock);
-				if (locking) {
-					s->writers++;
-					ref->writers++;
-				} else if (ref->writers != 0) {
-					s->writers--;
-					ref->writers--;
-				}
+			}
+			if (locking) {
+				s->writers++;
+				ref->writers++;
+			} else if (ref->writers != 0) {
+				s->writers--;
+				ref->writers--;
 			}
 			sh->seed++;
 			if (s->snapshotLock != NULL) {
@@ -3033,6 +3037,27 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 #define MALI_LOCK_DONE_MS       200
 #define MALI_LOCK_PIXELS        (800u * 1600u)
 
+/*
+ * (caiman) The screen recording's copier writes a picture beside the window server's drawing, under a write lock that it
+ * takes before QuartzCore hands the picture on (ScreenRecord.inc, transformSurface). The video daemon's read lock waits for it.
+ */
+static void
+surfaceWaitForWriter(MiniIOSurface * s)
+{
+	char name[MAXCOMLEN + 1];
+
+	if (*(volatile uint32_t *) &s->writers == 0) {
+		return;
+	}
+	proc_selfname(name, sizeof(name));
+	if (strcmp(name, "mediaplaybackd") != 0 && strcmp(name, "videocodecd") != 0 && strcmp(name, "replayd") != 0) {
+		return;
+	}
+	for (unsigned waited = 0; waited < 100 && *(volatile uint32_t *) &s->writers != 0; waited++) {
+		IOSleep(1);
+	}
+}
+
 static void
 surfaceSyncWithMali(MiniIOSurface * s)
 {
@@ -3049,8 +3074,8 @@ surfaceSyncWithMali(MiniIOSurface * s)
 	if (strcmp(name, "backboardd") != 0) {
 		return;
 	}
-	for (unsigned waited = 0; waited < MALI_LOCK_NEW_MS * 10 && mali_render_submits() == lastSubmits; waited++) {
-		IODelay(100);
+	for (unsigned waited = 0; waited < MALI_LOCK_NEW_MS && mali_render_submits() == lastSubmits; waited++) {
+		IOSleep(1);
 	}
 	lastSubmits = mali_render_submits();
 	for (unsigned tries = 0; tries < 200 && (n = mali_fence_take(entries, MALI_LOCK_FENCES)) == -1; tries++) {
@@ -3066,7 +3091,7 @@ surfaceSyncWithMali(MiniIOSurface * s)
 			if (now - began > limit) {
 				break;
 			}
-			if (spins < 80) {
+			if (spins < 8) {
 				IODelay(25);
 			} else {
 				IOSleep(1);
@@ -3134,6 +3159,7 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 			surfaceSyncWithGPU(s);
 			if (options & kSurfaceLockReadOnly) {
 				surfaceSyncWithMali(s);
+				surfaceWaitForWriter(s);
 			}
 			s->release();
 		}

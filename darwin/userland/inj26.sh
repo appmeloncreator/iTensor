@@ -71,6 +71,11 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/motion_caps.c" "$RN/userland/heic_vt.c"
 # the fused motion alone, for the applications that the owner installed (etc/inject.conf's @installed)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-motion.dylib -framework CoreFoundation -framework CoreMotion -lobjc -o "$O/libhakios-motion.dylib" "$RN/userland/motion_caps.c"
+# HEVC encoding in software: components/video/inject_videocodec.c, in videocodecd
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-videocodec.dylib -framework CoreFoundation -o "$O/libhakios-videocodec.dylib" "$RN/../components/video/inject_videocodec.c"
+# screen recording: the virtual display and a stand-in for the scaler, in backboardd (components/video/screen_record.mm)
+${DYN/xnu-clang/xnu-clang++} -std=c++17 -fobjc-arc -fvisibility=hidden -dynamiclib -install_name /hakios/lib/libhakios-screenrec.dylib \
+	-framework CoreFoundation -lobjc -o "$O/libhakios-screenrec.dylib" "$RN/../components/video/screen_record.mm"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
 $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"

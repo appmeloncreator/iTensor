@@ -229,6 +229,8 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-about.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-register.dylib trollstorehelper Filza FilzaHelper TrollStore TrollStoreLite
+/hakios/lib/libhakios-screenrec.dylib backboardd
+/hakios/lib/libhakios-videocodec.dylib videocodecd
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -425,7 +427,11 @@ try:
         major = int(plistlib.load(f)['ProductVersion'].split('.')[0])
 except (OSError, KeyError, ValueError, plistlib.InvalidFileException) as e:
     raise SystemExit(f'root26-darwin.sh: the system version is not in {sys.argv[2]}: {e}')
-flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}}}
+flags = {'MobileTimerFlags': {'core_data': {'Enabled': major >= 27}},
+         # screen recordings in H.264: the HEVC encoder is software, a few frames a second (components/video). Without the
+         # HDR and tone-mapped modes: for those the render server draws every frame a second time for the recording, where
+         # it otherwise copies the one on the screen (21 frames a second instead of 9 on caiman)
+         'ReplayKit': {name: {'Enabled': False} for name in ('recordingHEVC', 'recordingHDR', 'recordingSDRToneMapping')}}
 for domain, features in flags.items():
     with open(f'{sys.argv[1]}/{domain}.plist', 'wb') as f:
         plistlib.dump(features, f)

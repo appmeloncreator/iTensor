@@ -490,18 +490,17 @@ register_hevc_encoder(void)
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
 	void *create = codec != NULL ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
 	int (*register_encoder)(uint32_t, CFDictionaryRef, void *) = vt != NULL ? dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
-	CFStringRef *id_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
-	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
-	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
+	/* (the registration's own names: with the ones a list is answered in, the encoder counts as a hardware one) */
+	CFStringRef *name_key = vt != NULL ? dlsym(vt, "kVTVideoEncoder_EncoderNameKey") : NULL;
+	CFStringRef *hardware_key = vt != NULL ? dlsym(vt, "kVTVideoEncoder_IsHardwareAccelerated") : NULL;
 
-	if (create == NULL || register_encoder == NULL || id_key == NULL || name_key == NULL || hardware_key == NULL) {
+	if (create == NULL || register_encoder == NULL || name_key == NULL || hardware_key == NULL) {
 		say("hakios: cameracaptured: no software HEVC encoder to register\n");
 		return;
 	}
-	const void *keys[] = { *id_key, *name_key, *hardware_key };
-	const void *values[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"), CFSTR("HEVC (VCPHEVC, software)"),
-		kCFBooleanFalse };
-	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+	const void *keys[] = { *name_key, *hardware_key };
+	const void *values[] = { CFSTR("HEVC (VCPHEVC, software)"), kCFBooleanFalse };
+	CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
 	    &kCFTypeDictionaryValueCallBacks);
 	int status = register_encoder('hvc1', info, create);
 

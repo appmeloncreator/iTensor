@@ -75,6 +75,9 @@ full, said by Darwin's power source in minutes from the charge and an averaged c
 The Dynamic Island (boot-arg `island`, `arch/arm64/boot/src/`): the screen subtype that turns it on is from Jesvi-iOS,
 and the `island-notch-location` property iOS 27 asks for is from OneiOS (https://github.com/akshaynexus/OneiOS).
 
+OneiOS (akshaynexus and contributors, MIT, `components/video/oneios/LICENSE`): the stand-in for iOS's scaler on the
+processor, which screen recording copies its frames with (`components/video/oneios/ScreenRecord.inc`).
+
 ## Excluded from this repository
 
 Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:

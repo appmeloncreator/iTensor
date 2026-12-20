@@ -35,6 +35,11 @@
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" int mali_fence_take(uint64_t * entries, unsigned cap) __attribute__((weak));     /* ZumaMali.cpp */
+extern "C" int mali_fence_done(const uint64_t * entries, unsigned count) __attribute__((weak));
+extern "C" uint64_t mali_render_submits(void) __attribute__((weak));
+extern "C" bool mali_clean_caches(void) __attribute__((weak));
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* board/kernel.h */
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -3017,6 +3022,64 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 }
 
 /*
+ * (caiman) The Mali GPU's drawing is not tracked per surface (s->drawn stays 0), so a lock had nothing to wait for. The one
+ * reader that minds is the screen recording: its copier (components/video/oneios/ScreenRecord.inc, in backboardd) locks the
+ * composed frame the moment QuartzCore hands it on, and got it with half of the tiles drawn. For a read lock of the window
+ * server's on something as large as the screen: the render server's GPU work done, its L2 written out and the surface out
+ * of the processor's cache, as IOMobileFramebuffer::maliWait does for a frame of the panel's.
+ */
+#define MALI_LOCK_FENCES        16
+#define MALI_LOCK_NEW_MS        8       /* drawing that has not reached the kernel yet: waited for this long */
+#define MALI_LOCK_DONE_MS       200
+#define MALI_LOCK_PIXELS        (800u * 1600u)
+
+static void
+surfaceSyncWithMali(MiniIOSurface * s)
+{
+	static uint64_t lastSubmits;
+	uint64_t entries[3 * MALI_LOCK_FENCES], began, now, limit;
+	char name[MAXCOMLEN + 1];
+	int n = -1;
+
+	if (mali_fence_take == NULL || mali_fence_done == NULL || mali_render_submits == NULL || s->kpixels == NULL ||
+	    (uint64_t) s->info.width * s->info.height < MALI_LOCK_PIXELS) {
+		return;
+	}
+	proc_selfname(name, sizeof(name));
+	if (strcmp(name, "backboardd") != 0) {
+		return;
+	}
+	for (unsigned waited = 0; waited < MALI_LOCK_NEW_MS * 10 && mali_render_submits() == lastSubmits; waited++) {
+		IODelay(100);
+	}
+	lastSubmits = mali_render_submits();
+	for (unsigned tries = 0; tries < 200 && (n = mali_fence_take(entries, MALI_LOCK_FENCES)) == -1; tries++) {
+		IODelay(50);
+	}
+	if (n > 0 || n == -2) {
+		const unsigned count = n == -2 ? ~0u : (unsigned) n;
+
+		nanoseconds_to_absolutetime((uint64_t) MALI_LOCK_DONE_MS * NSEC_PER_MSEC, &limit);
+		began = mach_absolute_time();
+		for (unsigned spins = 0; mali_fence_done(entries, count) != 1; spins++) {
+			now = mach_absolute_time();
+			if (now - began > limit) {
+				break;
+			}
+			if (spins < 80) {
+				IODelay(25);
+			} else {
+				IOSleep(1);
+			}
+		}
+	}
+	if (mali_clean_caches != NULL) {
+		mali_clean_caches();
+	}
+	FlushPoC_DcacheRegion((vm_offset_t) s->kpixels, s->info.allocSize);
+}
+
+/*
  * A lock waits for the GPU (IOSurfaceLock without kIOSurfaceLockAvoidSync, as Apple's IOSurface does): what a submission
  * that names the surface's pixels draws is in them once the lock is taken, and out of this processor's cache, so that
  * the rows read are the GPU's and not lines the cache held from before. Without it SpringBoard took a scene's snapshot
@@ -3069,6 +3132,9 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 		IOLockUnlock(gSurfaceLock);
 		if (s != NULL) {
 			surfaceSyncWithGPU(s);
+			if (options & kSurfaceLockReadOnly) {
+				surfaceSyncWithMali(s);
+			}
 			s->release();
 		}
 	}

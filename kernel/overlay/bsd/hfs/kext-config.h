@@ -12,7 +12,7 @@
 #define FIFO                    1
 #define QUOTA                   0
 #define CONFIG_PROTECT          0
-#define CONFIG_SECLUDED_RENAME  0
+#define CONFIG_SECLUDED_RENAME  1
 
 #endif /* _hfs_config_ */
 

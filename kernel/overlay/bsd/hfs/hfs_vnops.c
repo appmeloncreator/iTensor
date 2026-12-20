@@ -4615,6 +4615,14 @@ hfs_vnop_renamex(struct vnop_renamex_args *ap)
 	if ((ap->a_flags & VFS_RENAME_FLAGS_MASK) == VFS_RENAME_SWAP) {
 		return hfs_rename_swap(ap);     /* (HakiOS: above) */
 	}
+	/*
+	 * (HakiOS) RENAME_SECLUDE: the rename only if nobody else has the file. Photos moves a file into its library with it
+	 * and nothing else (PLFileUtilities secureMoveItemAtURL:), so a screen recording was never saved. The check is below,
+	 * by the component's flag, as vfs_rename would set it for a file system without renamex.
+	 */
+	if ((ap->a_flags & VFS_RENAME_FLAGS_MASK) == VFS_RENAME_SECLUDE) {
+		fcnp->cn_flags |= CN_SECLUDE_RENAME;
+	} else
 	/* Check the flags first, so we can avoid grabbing locks if necessary */
 	if (ap->a_flags) {
 		/* These are the only flags we support for now */

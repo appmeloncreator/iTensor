@@ -72,6 +72,9 @@ gyroscope events of Apple's own gyroscope service, in radians per second on the 
 full, said by Darwin's power source in minutes from the charge and an averaged current (its 0701;
 `drivers/board/battery_core.h`, `drivers/board/battery.c`, `drivers/iokit/BoardBattery.cpp`).
 
+The Dynamic Island (boot-arg `island`, `arch/arm64/boot/src/`): the screen subtype that turns it on is from Jesvi-iOS,
+and the `island-notch-location` property iOS 27 asks for is from OneiOS (https://github.com/akshaynexus/OneiOS).
+
 ## Excluded from this repository
 
 Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:

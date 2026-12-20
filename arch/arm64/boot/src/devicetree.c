@@ -101,6 +101,14 @@ dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_
  * what the framebuffer is: sRGB.
  */
 static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
+/*
+ * boot-arg island=N: "artwork-device-subtype" N in place of the iPhone's own (the iPhone 11's is 1792), for a phone with its camera
+ * in the top centre of the screen: 2556 (iPhone 14 Pro), 2796 (14 Pro Max). By it SpringBoard turns on its own Dynamic Island
+ * (SystemAperture), as Jesvi-iOS found; it needs /buttons' home-button-type 2 too (run.c). MobileGestalt's cache is made anew at each boot.
+ * At rest the pill shows only with SpringBoard's setting SBAlwaysRenderSystemApertureFillOnGPU (com.apple.springboard, true):
+ * an iPhone's display controller draws its black fill, which no board here has.
+ */
+static uint32_t island_subtype;
 
 static void
 dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
@@ -108,6 +116,10 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 	for (uint32_t i = 0; i < count; i++) {
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
 			dt_prop(w, props[i].name, "sRGB", 5);
+			continue;
+		}
+		if (str_eq(props[i].name, "artwork-device-subtype") && island_subtype != 0) {
+			dt_prop(w, props[i].name, &island_subtype, sizeof(island_subtype));
 			continue;
 		}
 		dt_prop(w, props[i].name, data + props[i].offset, props[i].length);

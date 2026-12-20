@@ -170,6 +170,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int camera_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
+	island_subtype = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
@@ -186,6 +187,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+		if (starts_with(c, "island=") && (c == pi.cmdline || c[-1] == ' ')) {
+			island_subtype = 0;
+			for (const char *d = c + 7; *d >= '0' && *d <= '9' && island_subtype < 100000; d++) {
+				island_subtype = island_subtype * 10 + (uint32_t)(*d - '0');
+			}
+		}
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
 			ufs_requested = c[4] - '0';
@@ -568,6 +575,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
 	dt_identity(&w, id.product.props, id.product.count, id.product.data);
+	/*
+	 * island=N: iOS 27 first asks MobileGestalt DeviceSupportsDynamicIsland, answered from this property (OneiOS's
+	 * tree has it, with the 144 used here), and only then looks at artwork-device-subtype (devicetree.c).
+	 */
+	if (island_subtype != 0) {
+		dt_prop_u32(&w, "island-notch-location", 144);
+	}
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in

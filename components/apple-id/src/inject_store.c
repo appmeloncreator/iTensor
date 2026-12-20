@@ -1386,7 +1386,7 @@ a_media_token(void)
  */
 static id (*old_fetchMediaToken)(id, SEL);
 static id
-new_fetchMediaToken(id self, SEL cmd)
+ask_for_media_token(id self, SEL cmd)
 {
 	const char *on = knob("HAKIOS_FAKE_MEDIA_TOKEN");
 	const char *me = who_i_am();
@@ -1498,6 +1498,67 @@ new_fetchMediaToken(id self, SEL cmd)
 		}
 		return ours;
 	}
+}
+
+/*
+ * THE TOKEN ALREADY HERE. Apple's -fetchMediaToken tries a Private Access Token first; without a SEP that
+ * always fails, and its fallback (-_fetchTokenPromise:store:) asks the token service for a NEW token without
+ * looking at the one it saved. So every page view cost a token request (16 in one minute of browsing,
+ * 2026-12-19), and amp-api began to answer 429. The ordinary token Apple issued is good until it expires: it
+ * is taken from the service's own store while it is valid with five minutes to spare, as the code for
+ * clients without a Private Access Token does. An invalidated token (a 401) is marked or removed in that
+ * same store, so it is not handed out again. HAKIOS_TOKEN_REUSE=0 turns this off.
+ */
+static id
+new_fetchMediaToken(id self, SEL cmd)
+{
+	const char *on = knob("HAKIOS_TOKEN_REUSE");
+	const char *me = who_i_am();
+	Class mutable = objc_getClass("AMSMutablePromise");
+	SEL cached = sel_registerName("cachedMediaToken:"), finish = sel_registerName("addFinishBlock:");
+	id store, saved, ours;
+
+	if ((on != NULL && *on == '0') || me == NULL || strcmp(me, "AppStore") != 0 || mutable == Nil ||
+	    !((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), cached)) {
+		return ask_for_media_token(self, cmd);
+	}
+	store = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("tokenStore"));
+	saved = store != nil ? ((id (*)(id, SEL, id))objc_msgSend)(self, cached, store) : nil;
+	ours = saved != nil ? ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(mutable,
+	    sel_registerName("alloc")), sel_registerName("init")) : nil;
+	if (ours == nil) {
+		return ask_for_media_token(self, cmd);
+	}
+	/* (this file is C: a block keeps no object alive by itself, so both are held until the answer is given) */
+	((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+	((id (*)(id, SEL))objc_msgSend)(ours, sel_registerName("retain"));
+	((void (*)(id, SEL, id))objc_msgSend)(saved, finish, (id)^(id optional, id error) {
+		id token = error == NULL && optional != NULL ? ((id (*)(id, SEL))objc_msgSend)(optional,
+		    sel_registerName("value")) : NULL;
+
+		if (token != NULL && ((bool (*)(id, SEL))objc_msgSend)(token, sel_registerName("isValid")) &&
+		    !((bool (*)(id, SEL))objc_msgSend)(token, sel_registerName("isExpired")) &&
+		    !((bool (*)(id, SEL, double))objc_msgSend)(token, sel_registerName("willExpireWithin:"), 300.0)) {
+			say("hakios: store: fetchMediaToken -> the saved token, still good\n");
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), token);
+			((void (*)(id, SEL))objc_msgSend)(ours, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+			return;
+		}
+		say("hakios: store: fetchMediaToken: no saved token to use; asking for one\n");
+		((void (*)(id, SEL, id))objc_msgSend)(ask_for_media_token(self, cmd), finish,
+		    (id)^(id result, id why) {
+			if (result != NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"),
+				    result);
+			} else {
+				((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), why);
+			}
+			((void (*)(id, SEL))objc_msgSend)(ours, sel_registerName("release"));
+			((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("release"));
+		});
+	});
+	return ((id (*)(id, SEL))objc_msgSend)(ours, sel_registerName("autorelease"));
 }
 
 /*

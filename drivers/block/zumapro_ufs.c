@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * zumapro (Google Tensor G4, Pixel 9 Pro "caiman") UFS for HakiOS's U-Boot: READ ONLY.
+ * zumapro (Google Tensor G4, Pixel 9 Pro "caiman") UFS for HakiOS's U-Boot.
  *
  * Google's bootloader (ABL) shuts the storage down before it starts us: START STOP UNIT POWER DOWN, Hibern8,
  * the device's VCC (gpp0-1) driven low, the refclk pad left as a GPIO. This driver undoes that and brings the
@@ -11,12 +11,13 @@
  * The host's DMA is fenced (S2MPU) to the bootloader's own area: descriptors and a 1 MiB bounce buffer go on
  * the page where ABL kept its request list (inside reserved abl@f8800000), as caiman-xnu's tegu_ufs.c does.
  *
- * Nothing is ever written to the device: there is no write path, and the only commands that can be rung are
- * NOP OUT, the fDeviceInit flag query, TEST UNIT READY, READ CAPACITY(10) and READ(10) (checked right before
- * the doorbell).
+ * Two things can be written, and submit() checks each WRITE(10) against them right before the doorbell: HakiOS's
+ * own store inside userdata (ZP_STORE_FROM on), and devinfo's one block, to mark the running slot successful
+ * (zp_devinfo_mark). Nothing else on the device is.
  *
  *   zpufs init    bring the storage up and create the block device (once)
  *   zpufs info    what the host and the device say
+ *   zpufs devinfo the boot slots' record read, and the active slot marked successful if it is not
  */
 #include <blk.h>
 #include <malloc.h>
@@ -94,6 +95,9 @@ static struct {
 	int state;		/* 0 not tried, 1 up, -1 failed */
 	struct udevice *blk;
 	int writing;		/* submit(): this command is a WRITE(10), inside the window */
+	u8 lun;			/* the logical unit commands go to: 0 but while devinfo is looked for (zp_devinfo) */
+	u8 di_lun;		/* devinfo's one block, the only other write there is (zp_devinfo); di_lba 0: none */
+	u32 di_lba;
 	u64 w_lo, w_hi;		/* the only LBAs a write may reach: userdata's store area; 0, 0: none */
 } zp;
 
@@ -405,7 +409,7 @@ static int submit(enum upiu type, const u8 *cdb, unsigned int cdb_len, u32 len)
 	memset(u, 0, offsetof(struct ucd, prdt) + nprd * sizeof(u->prdt[0]));
 	u->cmd[0] = type;
 	u->cmd[1] = len ? (zp.writing ? 0x20 : 0x40) : 0x00;	/* write: data out; read: data in */
-	u->cmd[2] = 0;				/* LUN 0 */
+	u->cmd[2] = zp.lun;			/* LUN 0, or 1..7 while devinfo is looked for: never a well-known one */
 	u->cmd[3] = ++zp.tag;
 	if (type == UPIU_QUERY) {
 		u->cmd[5] = cdb[0] == 0x06 ? 0x81 : 0x01;
@@ -439,10 +443,13 @@ static int submit(enum upiu type, const u8 *cdb, unsigned int cdb_len, u32 len)
 		int q_ok = type == UPIU_QUERY && (u->cmd[12] == 0x05 || u->cmd[12] == 0x06) && u->cmd[13] == 0x01;
 		u64 wl = (u64)u->cmd[18] << 24 | u->cmd[19] << 16 | u->cmd[20] << 8 | u->cmd[21];
 		u32 wn = u->cmd[23] << 8 | u->cmd[24];
-		int w_ok = zp.writing && type == UPIU_COMMAND && op == 0x2a && (fl & 0x20) && !(fl & 0x40) &&
-			   ((t->dw0 >> 25) & 3u) == 1u && zp.w_lo != 0 && wn != 0 && wl >= zp.w_lo && wl + wn <= zp.w_hi &&
-			   len == wn * BLOCK;
+		int w_cmd = zp.writing && type == UPIU_COMMAND && op == 0x2a && (fl & 0x20) && !(fl & 0x40) &&
+			    ((t->dw0 >> 25) & 3u) == 1u && wn != 0 && len == wn * BLOCK;
+		int w_ok = w_cmd && ((zp.lun == 0 && zp.w_lo != 0 && wl >= zp.w_lo && wl + wn <= zp.w_hi) ||
+				     (zp.di_lba != 0 && zp.lun == zp.di_lun && zp.lun != 0 && wl == zp.di_lba && wn == 1));
 
+		if (zp.lun > 7)
+			return 5;
 		if (!w_ok && ((fl & 0x20) || ((t->dw0 >> 25) & 3u) == 1u ||
 			      !(type == UPIU_NOP_OUT || q_ok || (type == UPIU_COMMAND && op_ok))))
 			return 5;
@@ -781,6 +788,106 @@ static ulong zp_blk_read(struct udevice *dev, lbaint_t start, lbaint_t blkcnt, v
 	return done;
 }
 
+/*
+ * devinfo (12-14): Google's bootloader counts every start of a slot down (retry_count) until the
+ * slot is marked successful, which Android's boot control does once it is up and HakiOS never did -- after three
+ * starts the phone stopped in fastboot ("BL1 requested"). The record, as Google's gs-common bootctrl has it (facts
+ * only): devinfo's first 128 bytes, u32 magic 0x49564544, u16 major, u16 minor (A/B data from 3.3 on), 40 bytes,
+ * then per slot (a, b) u8 retry_count and a byte of flags (unbootable 1, successful 2, active 4, fastboot_ok 8) and
+ * two unused. This looks for the partition on LUNs 1..7 (devinfo is not on LUN 0's table) and says what it holds in
+ * env zpdi, which the loader hands to the kernel (uboot_di=). One byte of it may be written: zp_devinfo_mark().
+ */
+/*
+ * The active slot marked successful in devinfo's block: its flags byte | 2 and nothing else, only if the record is
+ * the one known (magic, 3.3+, exactly one slot active and that one bootable), one WRITE(10) of that block alone
+ * (di_lun/di_lba, which submit() checks), the unit's cache flushed, the block read back and every byte compared.
+ * Returns what to say after the record: "", ":ok" (marked), or why not.
+ */
+static const char *zp_devinfo_mark(u8 lun, u32 lba)
+{
+	u8 *b = (u8 *)(uintptr_t)(zp.dma + DMA_BOUNCE);
+	static u8 want[BLOCK];
+	u8 cdb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	int active, rc;
+
+	if (*(const u32 *)b != 0x49564544 || ((u32)*(const u16 *)(b + 4) << 16 | *(const u16 *)(b + 6)) < 0x30003)
+		return ":unknown";
+	if (((b[49] ^ b[53]) & 4) == 0)
+		return ":not1active";
+	active = (b[49] & 4) ? 0 : 1;
+	if (b[49 + 4 * active] & 1)
+		return ":unbootable";
+	if (b[49 + 4 * active] & 2)
+		return "";			/* marked already: nothing written */
+	memcpy(want, b, BLOCK);
+	want[49 + 4 * active] |= 2;
+	zp.di_lun = lun;
+	zp.di_lba = lba;
+	memcpy(b, want, BLOCK);
+	zp.writing = 1;
+	rc = 4;
+	for (int i = 0; i < 3 && rc == 4; i++)
+		rc = submit(UPIU_COMMAND, (const u8 [10]){ 0x2a, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, 1, 0 }, 10, BLOCK);
+	zp.writing = 0;
+	zp.di_lba = 0;
+	zp.di_lun = 0;
+	if (rc)
+		return ":wfail";
+	submit(UPIU_COMMAND, cdb, 10, 0);	/* SYNCHRONIZE CACHE(10) of the unit */
+	if (read10(lba, 1))
+		return ":rbfail";
+	if (memcmp(b, want, BLOCK))
+		return ":rbdiff";
+	return ":ok";
+}
+
+static void zp_devinfo(void)
+{
+	const u8 *b = (const u8 *)(uintptr_t)(zp.dma + DMA_BOUNCE);
+	char said[96] = "di=none";
+
+	for (u8 lun = 1; lun <= 7; lun++) {
+		u64 entries, found = 0;
+		u32 count, size, nblk;
+
+		zp.lun = lun;
+		if (read10(1, 1) || memcmp(b, "EFI PART", 8))
+			continue;
+		entries = *(const u64 *)(b + 72);
+		count = *(const u32 *)(b + 80);
+		size = *(const u32 *)(b + 84);
+		if (size < 128 || size > 4096 || count == 0 || count > 256 || entries > 0xffffffffull)
+			continue;
+		nblk = (count * size + BLOCK - 1) / BLOCK;
+		if (read10((u32)entries, nblk))
+			continue;
+		for (u32 i = 0; i < count && !found; i++) {
+			const u8 *e = b + i * size;
+			static const char name[] = "devinfo";
+			int match = 1;
+
+			for (unsigned j = 0; j < sizeof(name); j++)
+				if (e[56 + 2 * j] != (u8)name[j] || e[57 + 2 * j] != 0)
+					match = 0;
+			if (match)
+				found = *(const u64 *)(e + 32);
+		}
+		if (!found)
+			continue;
+		if (found > 0xffffffffull || read10((u32)found, 1)) {
+			snprintf(said, sizeof(said), "di=L%u@%llx:unread", lun, found);
+			break;
+		}
+		snprintf(said, sizeof(said), "di=L%u@%llx:m%08x:v%u.%u:a%02x%02x:b%02x%02x", lun, found, *(const u32 *)b,
+			 *(const u16 *)(b + 4), *(const u16 *)(b + 6), b[48], b[49], b[52], b[53]);
+		strlcat(said, zp_devinfo_mark(lun, (u32)found), sizeof(said));
+		break;
+	}
+	zp.lun = 0;
+	env_set("zpdi", said);
+	printf("zpufs: %s\n", said);
+}
+
 static ulong zp_blk_write(struct udevice *dev, lbaint_t start, lbaint_t blkcnt, const void *buffer)
 {
 	const u8 *in = buffer;
@@ -981,6 +1088,12 @@ static int do_zpufs(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[
 		return CMD_RET_USAGE;
 	if (!strcmp(argv[1], "init"))
 		return zp_init() ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+	if (!strcmp(argv[1], "devinfo")) {
+		if (zp.state != 1)
+			return CMD_RET_FAILURE;
+		zp_devinfo();
+		return CMD_RET_SUCCESS;
+	}
 	if (!strcmp(argv[1], "efi"))
 		return zp_efi_install() ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
 	if (!strcmp(argv[1], "info")) {

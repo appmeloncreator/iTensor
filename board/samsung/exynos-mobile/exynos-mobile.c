@@ -363,9 +363,63 @@ static void caiman_fb_fixup(void *fdt)
 	fdt_setprop_inplace(fdt, off, "reg", reg, sizeof(reg));
 }
 
+/*
+ * What Google's bootloader said, kept for Darwin's modem driver (drivers/board/zuma_modem.c): its device tree and the
+ * boot configuration behind the RAM disk hold this phone's hardware revision and identity, and are gone later. Copied
+ * into the modem's reserved memory (cp_rmem_1, no-map): { magic, version, tree size, configuration size }, the tree at
+ * +0x1000, the configuration at +0x1f0000. The caches are off here, so the copy is in RAM; whole aligned words only.
+ */
+#define CAIMAN_ABL_COPY		0xe9e00000UL
+#define CAIMAN_ABL_MAGIC	0x42414b48
+
+static void caiman_copy_words(unsigned long to, unsigned long from, u32 bytes)
+{
+	u32 i;
+
+	for (i = 0; i < bytes; i += 4)
+		writel(readl(from + i), to + i);
+}
+
+static void caiman_keep_abl(const void *own)
+{
+	const void *abl = (const void *)get_prev_bl_fdt_addr();
+	const fdt32_t *p;
+	u32 tree = 0, config = 0, bytes;
+	unsigned long end;
+	int off, len;
+
+	if (fdt_node_check_compatible(own, 0, "google,caiman"))
+		return;
+	if (abl && !((unsigned long)abl & 3) && !fdt_check_header(abl) && fdt_totalsize(abl) <= 0x1ef000) {
+		tree = ALIGN(fdt_totalsize(abl), 4);
+		caiman_copy_words(CAIMAN_ABL_COPY + 0x1000, (unsigned long)abl, tree);
+		off = fdt_path_offset(abl, "/chosen");
+		p = off < 0 ? NULL : fdt_getprop(abl, off, "linux,initrd-end", &len);
+		if (p && (len == 4 || len == 8)) {
+			end = fdt32_to_cpu(p[0]);
+			if (len == 8)
+				end = end << 32 | fdt32_to_cpu(p[1]);
+			/* "#BOOTCONFIG\n" closes it, its size and sum before that */
+			if (end > 0x80100000UL && end < 0x100000000UL && !(end & 3) &&
+			    readl(end - 12) == 0x4f4f4223 && readl(end - 8) == 0x4e4f4354 && readl(end - 4) == 0x0a474946) {
+				bytes = readl(end - 20);
+				if (bytes && bytes <= 0x10000 && !(bytes & 3)) {
+					caiman_copy_words(CAIMAN_ABL_COPY + 0x1f0000, end - 20 - bytes, bytes);
+					config = bytes;
+				}
+			}
+		}
+	}
+	writel(1, CAIMAN_ABL_COPY + 4);
+	writel(tree, CAIMAN_ABL_COPY + 8);
+	writel(config, CAIMAN_ABL_COPY + 12);
+	writel(CAIMAN_ABL_MAGIC, CAIMAN_ABL_COPY);
+}
+
 int board_early_init_f(void)
 {
 	exynos_parse_dram_banks(gd->fdt_blob);
+	caiman_keep_abl(gd->fdt_blob);
 	caiman_fb_fixup((void *)gd->fdt_blob);
 
 	return 0;

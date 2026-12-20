@@ -117,6 +117,8 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+cp "$US/src/gps_start.sh" "$T/bin/gps_start"
+chmod 755 "$T/bin/gps_start"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
@@ -223,6 +225,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
+/hakios/lib/libhakios-about.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-register.dylib trollstorehelper Filza FilzaHelper TrollStore TrollStoreLite
 CONF
@@ -629,7 +632,7 @@ fi
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
 # CPU_CLOCKS (default on): hkreboot clocks, the A720s to 1.8 GHz and the X4 to 2.0 GHz through ACPM (kern.hakios.cpufreq_req, board/zuma_usb_net.c);
 # the boot loader leaves them at about 1.1 GHz. Moderate on purpose: nothing throttles them for heat yet. CPU_CLOCKS=0 leaves them.
-{ [ -f "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/authorized_keys" ] && echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; [ -n "${CPU_CLOCKS:-1}" ] && [ "${CPU_CLOCKS:-1}" != 0 ] && echo "/hakios/bin/hkreboot clocks"; echo "/hakios/bin/var_store watch ${VAR_SAVE_SECS:-} ${VAR_SAVE_ONCE:-} &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "${SAPD_PATH:-/usr/local/sapd} >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ [ -f "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/authorized_keys" ] && echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; [ -n "${CPU_CLOCKS:-1}" ] && [ "${CPU_CLOCKS:-1}" != 0 ] && echo "/hakios/bin/hkreboot clocks"; echo "/hakios/bin/var_store watch ${VAR_SAVE_SECS:-} ${VAR_SAVE_ONCE:-} &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "${SAPD_PATH:-/usr/local/sapd} >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; echo "/hakios/bin/sh /hakios/bin/gps_start &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

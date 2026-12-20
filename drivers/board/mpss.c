@@ -5471,8 +5471,11 @@ static volatile uint32_t dms_answers;
 static volatile uint32_t dms_result, dms_error;
 static uint16_t dms_transaction;
 static uint32_t dms_waited_message;      /* the message whose answer dms_set_mode() waits for */
-static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
-static char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
+/* (zuma_modem.c: shared, the Pixel 9 Pro's modem keeps the same five and the name) */
+extern int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+extern char cellular_operator[40];
+int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
 static uint32_t nas_polls, nas_changes;
@@ -6723,12 +6726,19 @@ gnss_advance(void)
 	}
 }
 
+/* zuma_gnss.c: the Pixel's own receiver (no Qualcomm modem there) gives the same report and takes the same wish */
+extern bool zuma_gnss_fix_get(struct hakios_gnss_fix *fix);
+extern void zuma_gnss_session(int on);
+
 static int
 sysctl_gnss SYSCTL_HANDLER_ARGS
 {
 	struct hakios_gnss_fix fix;
 
 #pragma unused(oidp, arg1, arg2)
+	if (zuma_gnss_fix_get(&fix)) {
+		return SYSCTL_OUT(req, &fix, sizeof(fix));
+	}
 	if (!loc_opened || !loc.connected) {
 		return ENODEV;
 	}
@@ -6754,6 +6764,7 @@ sysctl_gnss_run SYSCTL_HANDLER_ARGS
 	}
 	gnss_wanted = value != 0;
 	gnss_poke = true;
+	zuma_gnss_session(value != 0);
 	return 0;
 }
 

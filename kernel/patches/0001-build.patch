@@ -99,7 +99,7 @@ diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,66 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,70 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -124,6 +124,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/zuma_aoc.c	standard
 +bsd/dev/board/zuma_amp.c	standard
 +bsd/dev/board/zuma_haptic.c	standard
++bsd/dev/board/zuma_modem.c	standard
++bsd/dev/board/zuma_gnss.c	standard
++bsd/dev/board/zuma_modem_fs.c	standard
++bsd/dev/board/zuma_pcie0.c	standard
 +bsd/dev/board/rtc.c	standard
 +bsd/dev/board/battery.c	standard
 +bsd/dev/board/ufs.c	standard

@@ -22,6 +22,12 @@
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
 
+## The Pixel 8a port
+
+Several Pixel 9 Pro drivers (`drivers/board/zuma_*.c`; each file's head says so) began as Martin Valba's for the Pixel 8a,
+https://github.com/Martinvlba/hakios-devices-akita: the modem, its PCIe channel and file system, the GNSS receiver, the AoC, the
+amplifiers, the vibration motor, Trusty and the first Mali driver. That repository names no licence; the credit for them is its author's.
+
 ## Linux
 
 Our drivers (`bsd/dev/board/*.c`, `BoardGPU.cpp`, ...) name the Linux drivers whose register layouts and bring-up

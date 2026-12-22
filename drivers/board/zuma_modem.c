@@ -93,6 +93,7 @@
 #include <miscfs/apfs/libdeflate/libdeflate.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/kauth.h>
 #include <sys/systm.h>
@@ -245,6 +246,8 @@ extern int proc_suser(struct proc *p);
 #define SIT_GET_OPERATOR                0x0702u
 #define SIT_SET_RADIO_POWER             0x0800u
 #define SIT_SET_ALLOW_NETWORK            0x074fu
+#define SIT_GET_NTW_MODE                0x0703u        /* (12-20) the network selection: automatic or manual */
+#define SIT_SET_NTW_MODE_AUTO           0x0704u        /* (12-20) automatic, as Android sets it */
 #define SIT_OEM_SET_CARRIER_CONFIG       0x4600u /* (unnamed in rild's table: the carrier configuration's place and manifest) */
 #define SIT_OEM_IND_CARRIER_INFO         0x4602u /* (... the modem saying whose card it has) */
 #define SIT_SET_DEBUG_TRACE                     0x090bu
@@ -262,6 +265,13 @@ extern int proc_suser(struct proc *p);
 #define SIT_IND_RADIO_READY             0x0803u
 #define SIT_GET_SIGNAL_STRENGTH         0x0900u
 #define SIT_SET_DEVICE_INFO             0x0922u
+/* (12-21, after Trijal Saha's samsung-sit for the Tensor G4, which registers this modem family: stock's start-up order) */
+#define SIT_ALLOW_DATA                  0x0710u /* one byte, 1: the packet domain may be used -- before the radio and after */
+#define SIT_OEM_SW_VERSION              0x4605u /* the two digits the IMEISV ends with, the CP firmware's version */
+#define SIT_GET_IMEISV_Q                0x0402u
+#define SIT_IND_REG_FAILED              0x074au
+#define SIT_CARRIER_CONFIG_STATUS       0x4601u
+#define SIT_SET_DATA_PROFILE            0x0613u /* the carrier's APN list, one request each, before the radio */
 #define SIT_SET_AP_SYSTEM_TIME          0x0949u
 #define SIT_IND_NTW_STATE_CHANGED       0x070eu
 #define SIT_GET_BASEBAND_VERSION        0x0901u
@@ -1073,6 +1083,32 @@ nv_file(const char *name, uint64_t least, uint64_t *size)
 	return data;
 }
 
+/*
+ * (12-21) the modem's own saves, kept: written to NV_DIR "nvsave_<id>.bin" -- new files of ours, beside the efs copies,
+ * which stay as they are (efs itself is never written). Android's rfsd keeps these; we threw them away every boot.
+ */
+static int
+nv_save_file(uint32_t id, const uint8_t *data, uint32_t len)
+{
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	char path[96];
+	int left = 0, error;
+
+	if (rootvnode == NULLVP) {
+		return ENOENT;
+	}
+	snprintf(path, sizeof(path), NV_DIR "nvsave_%u.bin", id);
+	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0600, 0, &vnode, context);
+	if (error != 0) {
+		return error;
+	}
+	error = vn_rdwr(UIO_WRITE, vnode, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_SYNC, vfs_context_ucred(context), &left,
+	    vfs_context_proc(context));
+	(void)vnode_close(vnode, FWRITE, context);
+	return error != 0 ? error : left != 0 ? EIO : 0;
+}
+
 /* (looked for before the modem is touched, so that it is not left half started) */
 static bool
 nv_files_there(void)
@@ -1682,6 +1718,20 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_rat, CTLFLAG_RD | CTLFLAG_LOCKED, &c
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_baseband, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_baseband, 0, "the baseband's version");
 
 static bool sit_request(unsigned id, const uint8_t *parameters, uint32_t len);
+static uint32_t ntw_auto = 1;
+static uint32_t sa_mode;
+static uint32_t modem_minimal;  /* (12-21) boot-arg modem_minimal=1: as the S20 port -- radio on, nothing else said */
+static unsigned radio_auto = 1;        /* (12-21) boot-arg modem_radio_auto */
+static bool radio_auto_done;
+static uint64_t sim_ready_ms;
+static unsigned start_delay_s = 15;    /* (12-21) boot-arg modem_start_delay */
+static unsigned usage_setting = 2;    /* (12-21) boot-arg modem_usage: 0 not sent, 1 voice, 2 data-centric */
+static unsigned rat_mask = 0x000401f8;  /* (12-21) the 0x074f network-type bitmap; boot-arg/sysctl modem_rat_mask, 0x1f8 = no NR */
+static unsigned nr_after_radio = 1;    /* (12-21) boot-arg modem_nr_after: SET_NR_MODE 0 the moment the radio is on */
+static char cc_override[41];            /* (12-20) boot-arg modem_cc: our card's carrier manifest, by name */
+static char carrier_id[12];             /* (12-20) boot-arg modem_carrier_id: Android's number for the card's carrier */                /* (12-20) boot-arg modem_sa=1: 5G standalone left on */
+static void attach_apn_send(void);           /* (12-20) boot-arg modem_ntw_auto=0: the selection mode only asked */
+static unsigned sit_test_id = 0xffff;   /* (12-20) the last kern.hakios.modem_sit request: its answer shown */
 static bool slot_request(unsigned stack, unsigned id, const uint8_t *parameters, uint32_t len);
 
 /*
@@ -1716,7 +1766,7 @@ static void carrier_answer(unsigned channel, const uint8_t *d, uint32_t n);
  */
 static int cellular_pin_state, cellular_pin_tries = -1, cellular_cs_registered;
 static char carrier_name[32], carrier_number[8];        /* (whose card it is, as the modem said: see carrier_answer) */
-static unsigned int allow_networks = 0x000403fe;
+static unsigned int allow_networks = 0x000401f8;      /* (12-21: stock's bitmap; was 0x000403fe) */
 static char attach_apn[64];
 static bool allow_said;
 static uint8_t sim_aid[16], sim_aid_len;
@@ -1808,13 +1858,46 @@ sit_understand(unsigned type, unsigned id, const uint8_t *d, uint32_t n)
 		(void)sit_request(SIT_GET_PS_REG_STATE, NULL, 0);
 		(void)sit_request(SIT_GET_OPERATOR, NULL, 0);
 		(void)sit_request(SIT_GET_SIGNAL_STRENGTH, NULL, 0);
+	} else if (type == 2 && id == SIT_CARRIER_CONFIG_STATUS && nr_after_radio) {
+		/*
+		 * (12-21) The Tracfone profile turns 5G standalone on (sa_mode 1, NR mode 3); Verizon then refuses the first
+		 * attach with cause 27 (N1 mode not allowed) and the modem stops searching. Both off the moment it is applied.
+		 */
+		static const char sa_off[] = "{\"sa_mode\":0}";
+		static const uint8_t nr_off[1] = { 0 };
+
+		(void)sit_request(0x0754, (const uint8_t *)sa_off, sizeof(sa_off) - 1);
+		(void)sit_request(0x0748u, nr_off, sizeof(nr_off));
+		printf("modem: %u: profile status: 5G standalone and NR told off\n", step);
 	} else if (type == 2 && (id == SIT_IND_RADIO_STATE_CHANGED || id == SIT_IND_RADIO_READY)) {
 		(void)sit_request(SIT_GET_RADIO_POWER, NULL, 0);
 	} else if (type == 1 && id == SIT_GET_RADIO_POWER && n >= 4) {
 		if (cellular_radio != s32_at(d, 0)) {
 			printf("modem: %u: the radio's state: %d (was %d)\n", step, s32_at(d, 0), cellular_radio);
+			if (s32_at(d, 0) == 10 && nr_after_radio) {
+				/*
+				 * (12-21, omamobile cheetah MODEM-PLAN: "a race with sitd") SET_NR_MODE 0 right after the radio is
+				 * ON, before registration: sent with the radio off the modem takes it, puts NR back itself at radio
+				 * on and sits in packet state 20 (emergency only) for good -- our state. Boot-arg modem_nr_after=0: not sent.
+				 */
+				static const uint8_t lte_only[1] = { 0 };
+
+				(void)sit_request(0x0748u, lte_only, sizeof(lte_only));
+				printf("modem: %u: NR mode 0 told right after radio on\n", step);
+			}
 		}
 		cellular_radio = s32_at(d, 0);
+	} else if (type == 1 && id == SIT_GET_IMEISV_Q && n >= 4) {
+		/* [length][digits]: the IMEISV, whose last two digits are the CP firmware's version. Only those two are used or
+		 * printed; the rest is the IMEI. */
+		unsigned len = d[0];
+
+		if (len >= 3 && len + 1 <= n && d[len - 1] >= '0' && d[len - 1] <= '9' && d[len] >= '0' && d[len] <= '9') {
+			const uint8_t sv[2] = { d[len - 1], d[len] };
+
+			(void)sit_request(SIT_OEM_SW_VERSION, sv, sizeof(sv));
+			printf("modem: %u: the software version told: %c%c\n", step, sv[0], sv[1]);
+		}
 	} else if (type == 1 && id == SIT_GET_BASEBAND_VERSION && n >= 2) {
 		strlcpy(cellular_baseband, (const char *)d + 1, n - 1 < sizeof(cellular_baseband) ? n - 1 : sizeof(cellular_baseband));
 	} else if (type == 1 && id == SIT_GET_SIM_STATUS && n >= 3) {
@@ -1855,17 +1938,24 @@ sit_understand(unsigned type, unsigned id, const uint8_t *d, uint32_t n)
 					(void)sit_request(SIT_SET_VOICE_OPERATION, voice, sizeof(voice));
 					(void)sit_request(SIT_SET_VONR_CAPABILITY, zero4, sizeof(zero4));
 					(void)sit_request(SIT_SET_ALLOW_NETWORK, set, sizeof(set));
-					if (attach_apn[0] != 0) {
-						static uint8_t apn[239];
-
-						bzero(apn, sizeof(apn));
-						apn[0] = 1;
-						apn[1] = 0x0e;
-						strlcpy((char *)apn + 4, attach_apn, 100);
-						apn[206] = 3;           /* (IPv4 and IPv6, at home and roaming) */
-						apn[236] = 3;
-						(void)sit_request(SIT_SET_INITIAL_ATTACH_APN, apn, sizeof(apn));
+					/*
+					 * (12-20) the network chosen automatically: with the activated card the modem heard Verizon's LTE at
+					 * 4 bars yet stayed "not registered, not searching" with no reject cause -- not told to pick one
+					 */
+					(void)sit_request(SIT_GET_NTW_MODE, NULL, 0);
+					if (ntw_auto) {
+						(void)sit_request(SIT_SET_NTW_MODE_AUTO, NULL, 0);
 					}
+					/*
+					 * (12-20) 5G standalone off: Verizon refused the activated Tracfone card there (5GMM #27, N1 mode not
+					 * allowed) and the modem tried nothing else. Boot-arg modem_sa=1: left on.
+					 */
+					if (!sa_mode) {
+						static const char sa_off[] = "{\"sa_mode\":0}";
+
+						(void)sit_request(0x0754, (const uint8_t *)sa_off, sizeof(sa_off) - 1);
+					}
+					attach_apn_send();
 				}
 			} else if (d[4] == 2 && cellular_pin_state != 2 && cellular_pin_state != 4) {
 				cellular_pin_state = 1;         /* (the PIN is wanted) */
@@ -2033,6 +2123,325 @@ slot_map_sysctl SYSCTL_HANDLER_ARGS
 	*(unsigned *)arg1 = value;
 	return 0;
 }
+/*
+ * (12-20) a test: one SIT request by hand, root only -- "ID [BYTE ...]" in hex (e.g. "704" or "74f 1f 00 00 00"); its answer is
+ * shown in the log. Never for requests that carry the card's numbers.
+ */
+static int
+sit_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	/*
+	 * (12-21) "ID HEX..": the ID, then the payload as a byte string (pairs of hex digits; spaces anywhere between
+	 * pairs). Until 12-21 each group was taken as ONE number and cut to its low byte: "0956 02000000" sent 00.
+	 * Up to 1024 bytes (SETUP_DATA_CALL is 971). Static buffers: kernel stacks are small; root alone, for tests.
+	 */
+	static char text[2 + 4 + 1 + 2 * 1024 + 256];
+	static uint8_t b[1024];
+	unsigned n = 0, id = 0, idd = 0;
+	int error;
+	const char *p = text;
+
+	text[0] = 0;
+	error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	while (*p == ' ') {
+		p++;
+	}
+	while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+		id = id * 16 + (unsigned)(*p <= '9' ? *p - '0' : (*p | 0x20) - 'a' + 10);
+		p++;
+		idd++;
+	}
+	if (idd == 0 || id == 0 || id > 0xffff) {
+		return EINVAL;
+	}
+	for (int half = -1; *p != 0; p++) {
+		unsigned v;
+
+		if (*p == ' ') {
+			continue;
+		}
+		if (*p >= '0' && *p <= '9') {
+			v = (unsigned)(*p - '0');
+		} else if ((*p | 0x20) >= 'a' && (*p | 0x20) <= 'f') {
+			v = (unsigned)((*p | 0x20) - 'a' + 10);
+		} else {
+			return EINVAL;
+		}
+		if (half < 0) {
+			half = (int)v;
+		} else {
+			if (n >= sizeof(b)) {
+				return EINVAL;
+			}
+			b[n++] = (uint8_t)(half << 4 | v);
+			half = -1;
+		}
+		if (p[1] == 0 && half >= 0) {
+			return EINVAL;  /* (an odd number of digits) */
+		}
+	}
+	sit_test_id = id;
+	return sit_request(id, n ? b : NULL, n) ? 0 : EIO;
+}
+/*
+ * (12-20) The modem's AT commands: umts_router, raw channel 21 (the Pixel's device tree). kern.hakios.modem_at="AT+CEREG?"
+ * (root) sends one; its answer is printed by at_say() with every quoted field blanked (areas, cells) and every run of 4 or
+ * more digits masked. Commands that would say the card's or the phone's numbers are refused here.
+ */
+#define CH_AT                   21u
+
+static int
+at_test_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[96] = "";
+	static uint8_t line[100];
+	int error = sysctl_handle_string(oidp, text, sizeof(text) - 2, req);
+	size_t n;
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	for (size_t i = 0; text[i] != 0; i++) {
+		if (strncasecmp(text + i, "CGSN", 4) == 0 || strncasecmp(text + i, "CIMI", 4) == 0 || strncasecmp(text + i, "CCID", 4) == 0 ||
+		    strncasecmp(text + i, "ICCID", 5) == 0 || strncasecmp(text + i, "CNUM", 4) == 0 || strncasecmp(text + i, "GSN", 3) == 0 ||
+		    strncasecmp(text + i, "IMEI", 4) == 0 || strncasecmp(text + i, "NV", 2) == 0) {
+			return EPERM;
+		}
+	}
+	n = strlcpy((char *)line, text, sizeof(line) - 1);
+	line[n++] = '\r';
+	if (!frame_put(&RAW_TX, CH_AT, line, (uint32_t)n, NULL, 0)) {
+		return EIO;
+	}
+	message(MSG_SEND_RAW);
+	printf("modem: at: sent %s\n", text);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_at, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, at_test_sysctl, "A",
+    "root, a test: one AT command to the modem; the answer, masked, is in the log");
+
+/* an AT answer, line by line: quoted fields blanked, 4+ digit runs masked */
+static void
+at_say(const uint8_t *p, uint32_t len)
+{
+	static char out[160];
+	uint32_t k = 0;
+	bool quoted = false;
+
+	for (uint32_t i = 0; i <= len; i++) {
+		char c = i < len ? (char)p[i] : '\n';
+
+		if (c == '\r' || c == '\n' || k >= sizeof(out) - 2) {
+			out[k] = 0;
+			if (k > 0) {
+				uint32_t run = 0;
+
+				for (uint32_t j = 0; j <= k; j++) {
+					if (j < k && out[j] >= '0' && out[j] <= '9') {
+						run++;
+					} else {
+						if (run >= 4) {
+							memset(out + j - run, '#', run);
+						}
+						run = 0;
+					}
+				}
+				printf("modem: at: %s\n", out);
+			}
+			k = 0;
+			quoted = false;
+			continue;
+		}
+		if (c == '"') {
+			quoted = !quoted;
+			if (quoted) {
+				out[k++] = '"';
+				out[k++] = '-';
+			} else {
+				out[k++] = '"';
+			}
+			continue;
+		}
+		if (!quoted && c >= 0x20 && c < 0x7f) {
+			out[k++] = c;
+		}
+	}
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_sit, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sit_test_sysctl, "A",
+    "root, a test: one SIT request, \"ID [BYTE ...]\" in hex; the answer is in the log");
+
+/* the APN the phone attaches to LTE with (boot-arg modem_apn=, or kern.hakios.modem_apn live); none: not said */
+static void attach_apn_send(void);
+
+/*
+ * (12-21) The rest of stock's start-up once the radio is on, in its order (Trijal Saha's mm-sit-boot-config.c, from
+ * captures of the Tensor G4's own Android): its queries, SGC, TTY, three JSON switches, cell broadcast off, the
+ * SIM's network code as "open carrier info", data allowed, mobile data on, NR mode 0, VoNR on, the network types,
+ * fast dormancy. Sent after the radio-on and before the attach APN (4 s later). Boot-arg modem_stock=0: not sent.
+ */
+static unsigned modem_stock = 1;
+static char modem_mccmnc[8] = "311480";
+
+static void
+stock_block_send(void)
+{
+	static const uint16_t queries[] = { 0x0400, 0x0403, 0x070c, 0x0711, 0x0718, 0x0810, 0x091b, 0x0957, 0x0615, 0x0615 };
+	static const uint8_t sgc[12] = { 1, 1 }, one[1] = { 1 }, zero1[1] = { 0 }, zero4[4] = { 0 };
+	static const char e0[] = "{\"enable\":0}", e1[] = "{\"enabled\":1}", nr[] = "{\"mode\":0}";
+	static const uint8_t vonr[4] = { 1, 0, 0, 0 }, dormancy[4] = { 10, 10, 10, 10 };
+	const uint8_t types[4] = { rat_mask & 0xff, (rat_mask >> 8) & 0xff, (rat_mask >> 16) & 0xff, rat_mask >> 24 };
+	uint8_t carrier[10] = { 0 }, data_state[2] = { (uint8_t)ril_stack, 1 };
+
+	if (!modem_stock) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+		(void)sit_request(queries[i], NULL, 0);
+	}
+	(void)sit_request(0x0404, sgc, sizeof(sgc));
+	(void)sit_request(0x0c20, one, 1);
+	(void)sit_request(0x0c33, zero1, 1);
+	(void)sit_request(0x0903, zero4, 4);
+	(void)sit_request(0x0413, NULL, 0);
+	(void)sit_request(0x097b, (const uint8_t *)e0, sizeof(e0));
+	(void)sit_request(0x097e, (const uint8_t *)e0, sizeof(e0));
+	(void)sit_request(0x096d, (const uint8_t *)e1, sizeof(e1));
+	(void)sit_request(0x0107, zero4, 4);
+	strlcpy((char *)carrier, modem_mccmnc, sizeof(carrier));
+	(void)sit_request(0x090d, carrier, sizeof(carrier));
+	(void)sit_request(0x0761, NULL, 0);
+	(void)sit_request(SIT_ALLOW_DATA, one, 1);
+	(void)sit_request(0x0625, data_state, sizeof(data_state));
+	(void)sit_request(0x1307, NULL, 0);
+	for (unsigned i = 0; i < 2; i++) {
+		(void)sit_request(0x0760, (const uint8_t *)nr, sizeof(nr));
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		(void)sit_request(0x0954, vonr, sizeof(vonr));
+	}
+	(void)sit_request(0x0755, NULL, 0);
+	for (unsigned i = 0; i < 3; i++) {
+		(void)sit_request(0x074f, types, sizeof(types));
+	}
+	(void)sit_request(0x0605, dormancy, sizeof(dormancy));
+	printf("modem: stock's radio-on block sent (network code %s)\n", modem_mccmnc);
+}
+
+/* (12-21) after a radio-on, as stock: "data allowed" twice more, and the attach APN about four seconds later */
+static uint64_t attach_due_ms;
+
+/*
+ * (12-21) The carrier's APN list, as Android registers it before the radio (Trijal Saha's samsung-sit: the CP takes
+ * the attach and the IMS context from this list). Verizon's, and the card's own attach APN as the default one. Layout
+ * (after the 12-byte header): u32 profile id (all ones: the CP picks), apn[101], pdp, roaming pdp, auth, user[50],
+ * password[50], 1 + 8 bytes, u32 wait, u8 enabled, u32 APN types (Android's bits), u32 bearers, u32 reserved.
+ */
+static void
+data_profiles_send(void)
+{
+	/*
+	 * (12-21) Stock's BuildSetDataProfile (omamobile data_call.profile_payload): Android's profile IDs (0 internet,
+	 * 2 IMS, 3 FOTA, 4 CBS), 20 connections in 300 s, bearer 0 = any. Ours had ID -1, limits 0 and a bearer mask:
+	 * the 5400 refused every one (error 2), so the modem had no profile to attach with.
+	 */
+	static const struct { uint32_t id; const char *apn; uint32_t types; } list[] = {
+		{ 0, "TRACFONE.VZWENTP", 0x1 | 0x4 | 0x8 },     /* default, supl, dun */
+		{ 2, "IMS", 0x40 | 0x100 },                     /* ims + initial attach */
+		{ 3, "VZWADMIN", 0x20 },                        /* fota */
+		{ 4, "VZWAPP", 0x2 | 0x80 },                    /* mms, cbs */
+	};
+	static uint8_t profile[234];
+
+	for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+		const uint32_t conns_time = 300, conns = 20;
+
+		bzero(profile, sizeof(profile));
+		memcpy(profile, &list[i].id, 4);
+		strlcpy((char *)profile + 4, list[i].apn, 101);
+		profile[0x75 - 12] = 3;         /* IPv4v6, home and roaming */
+		profile[0x76 - 12] = 3;
+		memcpy(profile + 0xdd - 12, &conns_time, 4);
+		memcpy(profile + 0xe1 - 12, &conns, 4);
+		profile[0xe9 - 12] = 1;         /* enabled */
+		memcpy(profile + 0xea - 12, &list[i].types, 4);
+		(void)sit_request(SIT_SET_DATA_PROFILE, profile, sizeof(profile));
+	}
+	printf("modem: the carrier's APN list given\n");
+}
+
+static void
+radio_on_said(void)
+{
+	static const uint8_t allow[1] = { 1 };
+
+	(void)sit_request(SIT_ALLOW_DATA, allow, sizeof(allow));
+	(void)sit_request(SIT_ALLOW_DATA, allow, sizeof(allow));
+	stock_block_send();
+	attach_due_ms = now_ms() + 4000;
+}
+
+static void
+attach_apn_send(void)
+{
+	static uint8_t apn[239];
+
+	if (attach_apn[0] == 0) {
+		return;
+	}
+	bzero(apn, sizeof(apn));
+	apn[0] = 1;
+	apn[1] = 0x0e;
+	strlcpy((char *)apn + 4, attach_apn, 100);
+	apn[206] = 3;           /* (IPv4 and IPv6, at home and roaming) */
+	apn[207] = 0;           /* (12-21: 207 and 237 are the P-CSCF requests, home and roaming; stock asks none) */
+	apn[236] = 3;           /* (the roaming protocol) */
+	apn[237] = 0;
+	if (strcasecmp(attach_apn, "IMS") == 0) {
+		/*
+		 * (12-21) Verizon attaches only on its IMS APN: stock (omamobile data_call.initial_attach ims=True) marks the
+		 * APN type IMS and asks the P-CSCF, home and roaming. Sent as a default APN, every fresh attach got cause 27.
+		 */
+		apn[3] = 1;
+		apn[207] = apn[237] = 3;
+	}
+	(void)sit_request(SIT_SET_INITIAL_ATTACH_APN, apn, sizeof(apn));
+	printf("modem: the attach APN: %s\n", attach_apn);
+}
+
+static int
+apn_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[64];
+	int error;
+
+	strlcpy(text, attach_apn, sizeof(text));
+	error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	strlcpy(attach_apn, text, sizeof(attach_apn));
+	attach_apn_send();
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_apn, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, apn_sysctl, "A",
+    "root: the APN to attach to LTE with; written: sent to the modem at once");
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_slot_map, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &slot_map, 0, slot_map_sysctl, "I",
     "root: which physical SIM slot each stack has: 12, 21; 3: ask");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_card_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &card_power, 1, slot_map_sysctl, "I",
@@ -2107,6 +2516,7 @@ slot_follow(unsigned stack, unsigned type, unsigned id, const uint8_t *d, uint32
 			printf("modem: %u: SIM stack %u is followed from here\n", step, stack + 1);
 			(void)sit_request(SIT_GET_RADIO_POWER, NULL, 0);
 		} else if (stack == ril_stack && state != 1) {
+			allow_said = false;     /* (12-20) a card taken out: the next one gets the networks, data modem and APN said again */
 			(void)slot_request(1 - stack, SIT_GET_SIM_STATUS, NULL, 0);
 		}
 	} else if (type == 2 && id == SIT_IND_SIM_STATUS_CHANGED && stack != ril_stack) {
@@ -2233,8 +2643,37 @@ carrier_answer(unsigned channel, const uint8_t *d, uint32_t n)
 		carrier_name[k] = 0;
 		strlcpy(carrier_number, number, sizeof(carrier_number));
 	}
+	if (strcmp(cc_override, "none") == 0) {   /* (12-21) modem_cc=none: no manifest at all, as omamobile's RIL by default */
+		printf("modem: %u: SIM stack %u: no carrier manifest told (modem_cc=none)\n", step, channel - CH_RIL + 1);
+		return;
+	}
 	if ((manifest = carrier_manifest_of(number)) == NULL) {
 		return;
+	}
+	/*
+	 * (12-20) boot-arg modem_cc=<the manifest's 40 hex digits>: our card's stack takes that carrier's instead. The network's
+	 * number alone picks its owner (311480: Verizon's own), but a reseller's card on it (Tracfone: GID1 BA0127..., carrier
+	 * 10008) has its own manifest, and Verizon's had the phone try 5G standalone and be refused (#27) and nothing else.
+	 */
+	if (channel == CH_RIL + ril_stack && number[0] != 0 && cc_override[0] != 0) {
+		static uint8_t name[20];
+		uint32_t size;
+		bool good = carrier_manifest_bytes(cc_override, &size) != NULL;
+
+		for (int i = 0; good && i < 20; i++) {
+			int hi = cc_override[2 * i], lo = cc_override[2 * i + 1];
+
+			hi = hi >= '0' && hi <= '9' ? hi - '0' : hi >= 'a' && hi <= 'f' ? hi - 'a' + 10 : -1;
+			lo = lo >= '0' && lo <= '9' ? lo - '0' : lo >= 'a' && lo <= 'f' ? lo - 'a' + 10 : -1;
+			good = hi >= 0 && lo >= 0;
+			name[i] = (uint8_t)(hi << 4 | lo);
+		}
+		if (good) {
+			manifest = name;
+			printf("modem: %u: SIM stack %u: the carrier's manifest as modem_cc says\n", step, channel - CH_RIL + 1);
+		} else {
+			printf("modem: %u: modem_cc: no such manifest in the pack, the network's own kept\n", step);
+		}
 	}
 	bzero(request, sizeof(request));
 	request[2] = (uint8_t)SIT_OEM_SET_CARRIER_CONFIG;
@@ -2264,7 +2703,7 @@ carrier_answer(unsigned channel, const uint8_t *d, uint32_t n)
  * HDLC frame (0x7e, address, control, packet, CRC-32, 0x7e; 0x7d escapes).
  */
 struct rpc_packet {
-	uint32_t type, channel, service, method, payload, status, call;
+	uint32_t type, channel, service, method, payload, status, call, payload_at;
 	bool framed;
 	uint8_t address[2], address_len, control;
 };
@@ -2362,6 +2801,9 @@ rpc_read(uint8_t *p, uint32_t n, struct rpc_packet *r)
 		case 2:
 			if (!rpc_varint(p, n, &at, &value) || value > n - at) {
 				return false;
+			}
+			if (key == (5 << 3 | 2)) {
+				r->payload_at = at;
 			}
 			at += (uint32_t)value;
 			break;
@@ -2570,7 +3012,21 @@ svc_answer(const struct svc_message *m, uint8_t *out)
 		}
 	}
 	out[n++] = 4 << 3;
-	if (m->kind == 7 && m->what == 1) {
+	if (m->kind == 7 && m->what == 1 && carrier_id[0] != 0 && m->name != NULL && m->name_len == 32 &&
+	    memcmp(m->name, "vendor.ril.modem.cfg.carrier_id", 31) == 0 && m->name[31] == (uint8_t)('0' + ril_stack)) {
+		uint32_t len = (uint32_t)strlen(carrier_id);
+
+		/* (12-20) our card's stack: Android's carrier number, as rild sets it: result 0, kind 7 { 2 answer { 1 value } } */
+		out[n++] = 0;
+		out[n++] = 7 << 3 | 2;
+		out[n++] = (uint8_t)(len + 4);
+		out[n++] = 2 << 3 | 2;
+		out[n++] = (uint8_t)(len + 2);
+		out[n++] = 1 << 3 | 2;
+		out[n++] = (uint8_t)len;
+		memcpy(out + n, carrier_id, len);
+		n += len;
+	} else if (m->kind == 7 && m->what == 1) {
 		out[n++] = 7;
 		out[n++] = 7 << 3 | 2;
 		out[n++] = 4;
@@ -2592,6 +3048,307 @@ svc_answer(const struct svc_message *m, uint8_t *out)
 
 static unsigned int rpc_answer = 1;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_answer, CTLFLAG_RW | CTLFLAG_LOCKED, &rpc_answer, 0, "1: the modem's questions for Android's services are declined at once");
+
+/*
+ * (12-21) the modem's own log, gems.gipc.UserspaceLog.SentLog (0x4e39c4ae / 0x0500bd5b, a client stream): its readable
+ * runs said, digits of four or more masked, and a line naming a subscriber's or a place's number left out altogether
+ */
+static uint32_t mlog_lines;
+
+static bool
+mlog_has(const char *h, const char *n)
+{
+	size_t nl_ = strlen(n);
+
+	for (; *h != 0; h++) {
+		if (strncmp(h, n, nl_) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+mlog_say(const uint8_t *p, uint32_t len)
+{
+	static const char *const secret[] = { "IMSI", "imsi", "IMEI", "imei", "ICCID", "iccid", "MSISDN", "msisdn", "CELL", "cell_id",
+		"cellId", "TAC", "tac", "PCI", "GCI", "ECI", "NCI", "LAT", "LON", "lat", "lon", "GUTI", "guti", "TMSI", "tmsi", "LOC", "SUPI", "SUCI",
+		"PLMN_ID", "Phone", "phone", "MDN", "mdn" };
+	char out[200];
+	uint32_t k = 0;
+
+	for (uint32_t i = 0; i <= len && mlog_lines < 600; i++) {
+		char c = i < len ? (char)p[i] : 0;
+
+		if (c >= 0x20 && c < 0x7f && k < sizeof(out) - 1) {
+			out[k++] = c;
+			continue;
+		}
+		out[k] = 0;
+		if (k >= 6) {
+			bool hide = false;
+			uint32_t run = 0;
+
+			for (unsigned s = 0; s < sizeof(secret) / sizeof(secret[0]); s++) {
+				if (mlog_has(out, secret[s])) {
+					hide = true;
+				}
+			}
+			for (uint32_t j = 0; j <= k; j++) {
+				if (j < k && ((out[j] >= '0' && out[j] <= '9') || (run > 0 && ((out[j] >= 'a' && out[j] <= 'f') || (out[j] >= 'A' && out[j] <= 'F'))))) {
+					run++;
+				} else {
+					if (run >= 4) {
+						memset(out + j - run, '#', run);
+					}
+					run = 0;
+				}
+			}
+			if (!hide) {
+				mlog_lines++;
+				printf("modem: mlog: %s\n", out);
+			}
+		}
+		k = 0;
+	}
+}
+
+/*
+ * (12-21) THE MODEM'S UE CAPABILITY FILES. The modem asks, on channel 132, gems.uecap_file.UecapFileService.Read
+ * (0xe62d33e2 / 0x5b7866da) for files of Android's /vendor/firmware/uecapconfig: UecapFileReadRequest {1 size, 2 block_size,
+ * 3 file_dir, 4 file_name}. Android's shared_modem_platform streams UecapFileReadResponse {1 offset, 2 data, 3 result,
+ * 4 last_block} back, block by block (SERVER_STREAM), then ends the call (RESPONSE, OK). Declined, the modem had no
+ * capabilities to attach with. The files: NV_DIR "uecap/", copied there from the phone's own vendor image.
+ */
+#define UECAP_BLOCK     1500u
+#define RPC_RESPONSE    1u
+#define RPC_SERVER_STREAM 7u     /* (pw_rpc packet.proto: 3 is the deprecated SERVER_STREAM_END) */
+static uint32_t uecap_served, uecap_missing;
+static unsigned uecap_mode;        /* (12-21) 0 stock's stream, 1 the same blocks as unary responses, 2 the old whole-file reply */
+SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_uecap, CTLFLAG_RW | CTLFLAG_LOCKED, &uecap_mode, 0, "uecap answer: 0 stream, 1 unary blocks, 2 whole file");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_rat_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &rat_mask, 0, "(12-21) 0x074f bitmap, also sent before the radio");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_crash_after, CTLFLAG_RW | CTLFLAG_LOCKED, &crash_after_s, 0, "(12-21) seconds into step 9: the modem asked to stop and started again (1 = now)");
+static char uecap_name[96];        /* (unary: one block per request; the next request for the same file goes on from here) */
+static uint64_t uecap_next;
+
+static uint32_t
+rpc_build(const struct rpc_packet *r, uint32_t type, const uint8_t *payload, uint32_t payload_len, uint8_t *raw, uint8_t *out)
+{
+	uint32_t n = 0, m = 0;
+
+	for (unsigned i = 0; r->framed && i < r->address_len; i++) {
+		raw[n++] = r->address[i];
+	}
+	if (r->framed) {
+		raw[n++] = r->control;
+	}
+	raw[n++] = 1 << 3;
+	n = rpc_put_varint(raw, n, type);
+	raw[n++] = 2 << 3;
+	n = rpc_put_varint(raw, n, r->channel);
+	for (unsigned f = 3; f <= 4; f++) {
+		uint32_t id = f == 3 ? r->service : r->method;
+
+		raw[n++] = (uint8_t)(f << 3 | 5);
+		for (unsigned b = 0; b < 4; b++) {
+			raw[n++] = (uint8_t)(id >> (8 * b));
+		}
+	}
+	if (payload_len != 0) {
+		raw[n++] = 5 << 3 | 2;
+		n = rpc_put_varint(raw, n, payload_len);
+		memcpy(raw + n, payload, payload_len);
+		n += payload_len;
+	}
+	if (r->call != 0) {
+		raw[n++] = 7 << 3;
+		n = rpc_put_varint(raw, n, r->call);
+	}
+	if (!r->framed) {
+		memcpy(out, raw, n);
+		return n;
+	}
+	{
+		uint32_t crc = rpc_crc(raw, n);
+
+		for (unsigned b = 0; b < 4; b++) {
+			raw[n++] = (uint8_t)(crc >> (8 * b));
+		}
+	}
+	out[m++] = 0x7e;
+	for (uint32_t i = 0; i < n; i++) {
+		if (raw[i] == 0x7e || raw[i] == 0x7d) {
+			out[m++] = 0x7d;
+			out[m++] = raw[i] ^ 0x20;
+		} else {
+			out[m++] = raw[i];
+		}
+	}
+	out[m++] = 0x7e;
+	return m;
+}
+
+static void
+uecap_serve(uint8_t channel, const struct rpc_packet *r, uint8_t *req, uint32_t req_len)
+{
+	char name[96] = "uecap/";
+	uint32_t dir = 0, at = 0, pieces = 0, p = 0, len = 0, block = 0;
+	uint64_t size = 0;
+	uint8_t *file = NULL, *payload = NULL, *raw = NULL, *out = NULL;
+	uint32_t payload_cap = 0, raw_cap = 0, out_cap = 0;
+	bool name_ok = false;
+
+	while (at < req_len) {
+		uint64_t key, v = 0;
+
+		if (!rpc_varint(req, req_len, &at, &key)) {
+			break;
+		}
+		if ((key & 7) == 0) {
+			if (!rpc_varint(req, req_len, &at, &v)) {
+				break;
+			}
+			if ((key >> 3) == 3) {
+				dir = (uint32_t)v;
+			}
+			if ((key >> 3) == 2) {
+				block = (uint32_t)v;
+			}
+		} else if ((key & 7) == 2) {
+			if (!rpc_varint(req, req_len, &at, &v) || v > req_len - at) {
+				break;
+			}
+			if ((key >> 3) == 4 && v > 0 && v < sizeof(name) - 7) {
+				name_ok = true;
+				for (uint32_t i = 0; i < v; i++) {
+					char c = (char)req[at + i];
+
+					if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+					    (c == '.' && i > 0))) {
+						name_ok = false;
+					}
+					name[6 + i] = c;
+					name[7 + i] = 0;
+				}
+			}
+			at += (uint32_t)v;
+		} else {
+			break;
+		}
+	}
+	if (name_ok) {
+		file = nv_file(name, 1, &size);
+	}
+	/*
+	 * (12-21, after Trijal08/exynos-modem's capture of stock) the answer is a stream: per block of the size the modem asked
+	 * (block_size, 4000), one SERVER_STREAM packet whose payload is only field 1, the block's bytes -- no offset, no
+	 * result, no last_block --, each in a whole frame of its own and with the request's call; then one bare RESPONSE that
+	 * ends the read. The old answer (data in field 2, one response cut into standalone 1500-byte frames) was not read
+	 * by the modem at all: it asked again and again (VZW_*.binarypb 10 times) and went on without its LTE capabilities.
+	 */
+	if (block == 0 || block > 4000) {
+		block = 4000;
+	}
+	payload_cap = block + 16;
+	raw_cap = payload_cap + 96;
+	out_cap = 2 * raw_cap + 2;
+	payload = kalloc_data(payload_cap, Z_WAITOK);
+	raw = kalloc_data(raw_cap, Z_WAITOK);
+	out = kalloc_data(out_cap, Z_WAITOK);
+	if (payload == NULL || raw == NULL || out == NULL) {
+		goto done;
+	}
+	if (uecap_mode == 2 && file != NULL) {
+		uint8_t *whole = kalloc_data((uint32_t)size + 32, Z_WAITOK), *wraw = kalloc_data((uint32_t)size + 128, Z_WAITOK),
+		    *wout = kalloc_data(2 * ((uint32_t)size + 128) + 2, Z_WAITOK);
+
+		if (whole != NULL && wraw != NULL && wout != NULL) {
+			p = 0;
+			whole[p++] = 2 << 3 | 2;
+			p = rpc_put_varint(whole, p, (uint32_t)size);
+			memcpy(whole + p, file, size);
+			p += (uint32_t)size;
+			whole[p++] = 4 << 3;
+			whole[p++] = 1;
+			len = rpc_build(r, RPC_RESPONSE, whole, p, wraw, wout);
+			for (uint32_t o = 0; o < len; o += 1500) {
+				uint32_t k = len - o < 1500 ? len - o : 1500;
+
+				if (!frame_put(&FMT_TX, channel, wout + o, 0, wout + o, k)) {
+					break;
+				}
+				message(MSG_SEND_FMT);
+				pieces++;
+			}
+		}
+		if (whole != NULL) {
+			kfree_data(whole, (uint32_t)size + 32);
+		}
+		if (wraw != NULL) {
+			kfree_data(wraw, (uint32_t)size + 128);
+		}
+		if (wout != NULL) {
+			kfree_data(wout, 2 * ((uint32_t)size + 128) + 2);
+		}
+		goto done;
+	}
+	if (file == NULL) {
+		len = rpc_refusal(r, out);
+		if (frame_put(&FMT_TX, channel, out, 0, out, len)) {
+			message(MSG_SEND_FMT);
+		}
+		goto done;
+	}
+	for (uint64_t o = 0; o < size;) {
+		uint32_t n = size - o < block ? (uint32_t)(size - o) : block;
+
+		for (;;) {
+			p = 0;
+			payload[p++] = 1 << 3 | 2;
+			p = rpc_put_varint(payload, p, n);
+			memcpy(payload + p, file + o, n);
+			p += n;
+			len = rpc_build(r, uecap_mode == 1 ? RPC_RESPONSE : RPC_SERVER_STREAM, payload, p, raw, out);
+			if (((FRAME_HEADER + len + 7) & ~7u) < IPC_FMT_TX_SIZE - 8 || n <= 256) {
+				break;
+			}
+			n /= 2;         /* (an escaped HDLC packet that would not fit the 4 KB ring: a smaller block) */
+		}
+		if (!frame_put(&FMT_TX, channel, out, 0, out, len)) {
+			printf("modem: %u: uecap: %s: block at %llu not sent\n", step, name + 6, o);
+			goto done;
+		}
+		message(MSG_SEND_FMT);
+		pieces++;
+		o += n;
+	}
+	if (uecap_mode == 0) {
+		len = rpc_build(r, RPC_RESPONSE, NULL, 0, raw, out);
+		if (frame_put(&FMT_TX, channel, out, 0, out, len)) {
+			message(MSG_SEND_FMT);
+		}
+	}
+done:
+	if (file != NULL) {
+		uecap_served++;
+	} else {
+		uecap_missing++;
+	}
+	printf("modem: %u: uecap: %s (dir %u): %s, %llu bytes, %u stream blocks of up to %u, then the end\n", step, name + 6, dir,
+	    file != NULL ? "served" : "not there", size, pieces, block);
+	if (file != NULL) {
+		kfree_data(file, size);
+	}
+	if (payload != NULL) {
+		kfree_data(payload, payload_cap);
+	}
+	if (raw != NULL) {
+		kfree_data(raw, raw_cap);
+	}
+	if (out != NULL) {
+		kfree_data(out, out_cap);
+	}
+}
 
 /* a packet of channel 130 or 132: which service and method it is for (their numbers; never what it holds), a request declined */
 static void
@@ -2635,7 +3392,46 @@ rpc_take(uint8_t channel, uint8_t *packet, uint32_t len)
 	}
 	printf("modem: %u: channel %u: rpc type %u, channel %u, service 0x%08x, method 0x%08x, call %s, %u bytes of payload%s\n", step, channel,
 	    r.type, r.channel, r.service, r.method, r.call != 0 ? "yes" : "no", r.payload, r.framed ? ", framed" : "");
+	if (r.service == 0xe62d33e2u) {   /* (12-21) gems.uecap_file.UecapFileService: what the modem asks for, said whole */
+		char hx[3 * 80 + 1] = "", tx[81] = "";
+
+		for (uint32_t i = 0; i < r.payload && i < 80; i++) {
+			uint8_t c = packet[r.payload_at + i];
+
+			snprintf(hx + 3 * i, 4, " %02x", c);
+			tx[i] = c >= 0x20 && c < 0x7f ? (char)c : '.';
+			tx[i + 1] = 0;
+		}
+		printf("modem: %u: uecap ask:%s | %s\n", step, hx, tx);
+	}
+	if (r.type == 4) {
+		static uint32_t client_errors;
+
+		if (client_errors++ < 6) {
+			printf("modem: %u: channel %u: the modem's error on service 0x%08x: status %u\n", step, channel, r.service, r.status);
+		}
+	}
+	if (r.service == 0x4e39c4aeu) {   /* (the modem's log: taken, never declined) */
+		if (r.payload != 0) {
+			mlog_say(packet + r.payload_at, r.payload);
+		}
+		return;
+	}
 	if (r.type != RPC_REQUEST || rpc_answer == 0) {
+		return;
+	}
+	if (r.service == 0xe62d33e2u && r.method == 0x5b7866dau && r.payload != 0) {
+		uecap_serve(channel, &r, packet + r.payload_at, r.payload);
+		return;
+	}
+	if (channel == 132) {   /* (12-21) GIPC: stock's shared_modem_platform acks every request with a bare OK RESPONSE */
+		uint8_t raw_ack[RPC_REFUSAL], ack[2 * RPC_REFUSAL + 2];
+
+		n = rpc_build(&r, RPC_RESPONSE, NULL, 0, raw_ack, ack);
+		if (frame_put(&FMT_TX, channel, ack, 0, ack, n)) {
+			message(MSG_SEND_FMT);
+			printf("modem: %u: channel %u: service 0x%08x acked\n", step, channel, r.service);
+		}
 		return;
 	}
 	n = rpc_refusal(&r, refusal);
@@ -2680,7 +3476,9 @@ frames_say(const struct queue *q)
 			unsigned id = length >= 4 ? payload[2] | payload[3] << 8 : 0;
 
 			if (!(channel == CH_RIL + ril_stack && (id == SIT_GET_RADIO_POWER || id == SIT_IND_RADIO_STATE_CHANGED || id == SIT_IND_RADIO_READY ||
-			    id == SIT_SET_RADIO_POWER || id == SIT_GET_SIGNAL_STRENGTH))) {
+			    id == SIT_SET_RADIO_POWER || id == SIT_GET_SIGNAL_STRENGTH || id == SIT_GET_NTW_MODE || id == SIT_SET_NTW_MODE_AUTO ||
+			    id == SIT_CARRIER_CONFIG_STATUS || id == SIT_ALLOW_DATA || id == 0x0720 /* (12-21) IND_AC_BARRING_INFO: flags */ || id == 0x0956 || id == 0x0957 || id == SIT_SET_DATA_PROFILE || id == SIT_OEM_SW_VERSION ||
+			    id == sit_test_id))) {
 				shown = 0;
 			}
 		}
@@ -2704,6 +3502,111 @@ frames_say(const struct queue *q)
 			} else {
 				printf("modem: %u: SIM stack %u: %s 0x%04x %s, %u bytes:%s\n", step, channel - CH_RIL + 1,
 				    type == 2 ? "indication" : "message", id, name, length > head ? length - head : 0, shown > head ? text + 3 * head : " (not shown)");
+			}
+			if (type == 2 && id == 0x074b && length > head + 4) {
+				/*
+				 * (12-20) IND_BARRING_INFO_CHANGED: the cell's identity (never printed), then a 4-byte count and that many
+				 * 17-byte records {service, barring type, factor, time, barred} -- found from the end, where the count
+				 * must agree. Android's service types: 0 CS service, 1 PS service, 2 CS voice, 3 MO signalling, 4 MO
+				 * data, 5 CS fallback, 6 MMTEL voice, 7 MMTEL video, 8 emergency, 9 SMS; barring type 0 none, 1 conditional, 2 unconditional.
+				 */
+				uint32_t body = length - head, count = 0;
+				const uint8_t *f = payload + head;
+
+				for (uint32_t c = 1; c <= 32 && 17 * c + 4 <= body; c++) {
+					if ((uint32_t)s32_at(f, body - 17 * c - 4) == c) {
+						count = c;
+						break;
+					}
+				}
+				printf("modem: barring: %u records%s\n", count, count == 0 ? " (layout not matched)" : "");
+				for (uint32_t c = 0; c < count; c++) {
+					const uint8_t *r = f + body - 17 * count + 17 * c;
+
+					printf("modem: barring: service %u, type %u, factor %u, time %u, barred %u\n", (uint32_t)s32_at(r, 0), (uint32_t)s32_at(r, 4),
+					    (uint32_t)s32_at(r, 8), (uint32_t)s32_at(r, 12), r[16]);
+				}
+			}
+			if (type == 2 && id == 0x0932 && length > head) {
+				/* (12-20) IND_FORWARDING_AT_COMMAND: an AT answer to SIT_SET_FORWARDING_AT_COMMAND 0x931 -- masked as at_say does */
+				printf("modem: at: (%u bytes)\n", length - head);
+				at_say(payload + head, length - head);
+			}
+			if (type == 2 && id == 0x090a && length > head) {
+				/*
+				 * (12-20) IND_DISPLAY_ENG: the modem's engineering screen (kern.hakios.modem_sit="908 MODE"), as text. A
+				 * piece naming where the phone is or who it is (a cell, an area, a network, the card) is left out and
+				 * every run of 4 or more digits masked.
+				 */
+				static char piece[128];
+				static const char *const hide[] = { "CELL", "TAC", "LAC", "PCI", "GCI", "ECI", "NCI", "PLMN", "IMSI", "IMEI",
+					"LOC", "MCC", "MNC", "ICCID", "MSISDN", "ARFCN", "GPS", "LAT", "LON" };
+				uint32_t k = 0;
+
+				for (uint32_t i = head; i <= length; i++) {
+					uint8_t c = i < length ? payload[i] : 0;
+
+					if (c >= 0x20 && c < 0x7f && k < sizeof(piece) - 1) {
+						piece[k++] = (char)c;
+						continue;
+					}
+					piece[k] = 0;
+					if (k >= 3) {
+						bool bad = false;
+						uint32_t run = 0;
+
+						for (unsigned h = 0; h < sizeof(hide) / sizeof(hide[0]) && !bad; h++) {
+							size_t hl = strlen(hide[h]);
+
+							for (uint32_t j = 0; j + hl <= k && !bad; j++) {
+								bad = strncasecmp(piece + j, hide[h], hl) == 0;
+							}
+						}
+						for (uint32_t j = 0; j <= k; j++) {
+							if (j < k && piece[j] >= '0' && piece[j] <= '9') {
+								run++;
+							} else {
+								if (run >= 4) {
+									memset(piece + j - run, '#', run);
+								}
+								run = 0;
+							}
+						}
+						if (!bad) {
+							printf("modem: eng: %s\n", piece);
+						}
+					}
+					k = 0;
+				}
+			}
+			if (type == 2 && id == 0x070e && length >= head + 48) {
+				/*
+				 * (12-21) IND_NTW_STATE_CHANGED: its head (state, cause, rat) and its last 40 bytes -- the cell's identity
+				 * sits between and is NEVER printed. Looking for the network's reason for "denied".
+				 */
+				const uint8_t *f = payload + head;
+				unsigned m = length - head;
+				char t[3 * 40 + 1];
+
+				for (unsigned i = 0; i < 40; i++) {
+					snprintf(t + 3 * i, 4, "%02x ", f[m - 40 + i]);
+				}
+				printf("modem: %u: network state report (%u bytes): head %02x %02x %02x %02x, tail %s\n", step, m, f[0], f[1], f[2], f[3], t);
+			}
+			if (type == 2 && id == 0x074a && length >= head + 9) {
+				/*
+				 * (12-20) IND_REG_FAILED, as libsitril's ProtocolRegistrationFailedAdapter reads it: the network (6 characters),
+				 * the domain (1 CS, 2 PS, 3 both), the cause and the additional cause (0xff none); then the cell's identity --
+				 * where the phone is -- NEVER printed.
+				 */
+				const uint8_t *f = payload + head;
+				char plmn[7];
+
+				for (unsigned i = 0; i < 6; i++) {
+					plmn[i] = f[i] >= 0x20 && f[i] < 0x7f ? (char)f[i] : '.';
+				}
+				plmn[6] = 0;
+				printf("modem: %u: REGISTRATION FAILED on %s: domain %u, cause %u, additional cause %u\n", step, plmn, f[6], f[7], f[8]);
 			}
 			if (type == 2 && id == SIT_OEM_IND_CARRIER_INFO && length >= head) {
 				carrier_answer(channel, payload + head, length - head);
@@ -2843,7 +3746,8 @@ rfs_message(const uint8_t *m, uint32_t length)
 			for (uint32_t i = 0; i < rfs.size; i++) {
 				sum = sum * 31 + rfs.data[i];
 			}
-			printf("modem: %u: files: file %u: 0x%x bytes taken (kept in memory only; sum 0x%08x)\n", step, rfs.id, rfs.size, sum);
+			printf("modem: %u: files: file %u: 0x%x bytes taken (sum 0x%08x), kept as nvsave_%u.bin: error %d\n", step, rfs.id, rfs.size, sum,
+			    rfs.id, nv_save_file(rfs.id, rfs.data, rfs.size));
 			if (rfs.id < 8) {
 				rfs.saved[rfs.id] = rfs.size;
 			}
@@ -2936,6 +3840,8 @@ raw_serve(void)
 			rfs_message(payload, length);
 		} else if (channel == CH_RFS && length <= 2048 && config == 0) {
 			rfs_message(payload, length);   /* (the modem's own frames here carry 0: whole messages all the same) */
+		} else if (channel == CH_AT) {
+			at_say(payload, length < 2048 ? length : 2048);
 		} else if (channel == CH_GNSS_BOOT) {
 			talked_at = now_ms();
 			bzero(gnss_answer, sizeof(gnss_answer));
@@ -3323,6 +4229,17 @@ restart:
 		 * 32-byte names, Android's own for this phone (the model, a build, the device, the system's version). The modem's
 		 * indications (SIM, radio ready, network, signal) start only after the second one's answer.
 		 */
+		if (start_delay_s != 0) {
+			/*
+			 * (12-21) omamobile cheetah MODEM-PLAN "a race with sitd": a client that talks before the modem has
+			 * finished its own start leaves it in packet state 20 for good (the sign: SET_NR_MODE taken with the
+			 * radio off). Ours is in the kernel and faster than any; wait. Boot-arg modem_start_delay=SECONDS.
+			 */
+			printf("modem: 8: waiting %u s before speaking (modem_start_delay)\n", start_delay_s);
+			for (unsigned w = 0; w < start_delay_s * 10; w++) {
+				sleep_ms(100);
+			}
+		}
 		clock_get_calendar_microtime(&seconds, &micro);
 		days = seconds / 86400;
 		of_day = seconds % 86400;
@@ -3364,15 +4281,37 @@ restart:
 			uint8_t set[4] = { (uint8_t)allow_networks, (uint8_t)(allow_networks >> 8), (uint8_t)(allow_networks >> 16),
 				           (uint8_t)(allow_networks >> 24) };
 
-			(void)sit_request(SIT_SET_DEBUG_TRACE, trace, sizeof(trace));
-			(void)sit_request(SIT_SET_MODEM_CONFIG, config, sizeof(config));
-			(void)sit_request(SIT_SET_SGC, sgc, sizeof(sgc));
+			if (!modem_minimal) {
+				static const uint8_t allow[1] = { 1 };
+
+				(void)sit_request(SIT_GET_IMEISV_Q, NULL, 0);       /* (its answer sends the software version: sit_understand) */
+				(void)sit_request(SIT_SET_DEBUG_TRACE, trace, sizeof(trace));
+				(void)sit_request(SIT_ALLOW_DATA, allow, sizeof(allow));
+				(void)sit_request(SIT_SET_MODEM_CONFIG, config, sizeof(config));
+				if (usage_setting != 0) {
+					/* (12-21) UE usage setting 0x0956 (1 voice-centric, 2 data-centric), sent early: refused later (error 2) */
+					const uint8_t u[4] = { usage_setting, 0, 0, 0 };
+
+					(void)sit_request(0x0956, u, sizeof(u));
+					(void)sit_request(0x0957, NULL, 0);
+				}
+				(void)sit_request(SIT_SET_SGC, sgc, sizeof(sgc));
+			}
 			radio_at_start = radio_on;
 			if (radio_at_start) {
+				attach_apn_send();      /* (12-21) before the radio: the first attach happens ~5 s after it */
+				{
+					const uint8_t m[4] = { rat_mask & 0xff, (rat_mask >> 8) & 0xff, (rat_mask >> 16) & 0xff, rat_mask >> 24 };
+
+					(void)sit_request(0x074f, m, sizeof(m));
+				}
 				(void)sit_request(SIT_SET_RADIO_POWER, on, sizeof(on));
+				radio_on_said();
 			}
-			(void)sit_request(SIT_SET_PREFERRED_DATA_MODEM, data_modem, sizeof(data_modem));
-			(void)sit_request(SIT_SET_NULL_CIPHER_INTEGRITY_ENABLE, cipher, sizeof(cipher));
+			if (!modem_minimal) {
+				(void)sit_request(SIT_SET_PREFERRED_DATA_MODEM, data_modem, sizeof(data_modem));
+				(void)sit_request(SIT_SET_NULL_CIPHER_INTEGRITY_ENABLE, cipher, sizeof(cipher));
+			}
 			(void)sit_request(SIT_SET_IND_CMD_FILTER, filter, sizeof(filter));
 			(void)sit_request(SIT_SET_SCREEN_STATE, screen, sizeof(screen));
 			if (allow_networks != 0) {
@@ -3454,7 +4393,7 @@ restart:
 			}
 			doorbell_owed = false;
 			rfs.size = 0;
-			if (++restarts > 3) {
+			if (++restarts > 8) {   /* (12-21) 3 -> 8: live restart tests */
 				printf("modem: 9: started again three times already: left off\n");
 				return;
 			}
@@ -3472,9 +4411,31 @@ restart:
 			zuma_gnss_wanted = 0;
 			gnss_boot_run();
 		}
+		if (attach_due_ms != 0 && now_ms() >= attach_due_ms) {
+			attach_due_ms = 0;
+			attach_apn_send();       /* (stock: the attach APN ~4 s after the radio, then registered a second later) */
+		}
 		if (now_ms() - talked_at >= poke_ms) {
 			poke_ms = poke_ms < 30000 ? poke_ms * 2 : 60000;
 			(void)sit_request(SIT_GET_RADIO_POWER, NULL, 0);
+		}
+		if (radio_auto && !radio_auto_done) {
+			/*
+			 * (12-21) The radio on by itself each boot, as it registered by hand: 5 s after the card is ready (state 5),
+			 * through the path below that gives the data profiles and the attach APN first. Once per boot: a later
+			 * modem_radio=0 (by hand or the heat guard) is kept. Boot-arg modem_radio_auto=0: not.
+			 */
+			if (cellular_sim != 5) {
+				sim_ready_ms = 0;
+			} else if (sim_ready_ms == 0) {
+				sim_ready_ms = now_ms();
+			} else if (now_ms() - sim_ready_ms >= 5000) {
+				radio_auto_done = true;
+				if (!radio_on) {
+					radio_on = 1;
+					printf("modem: 9: the radio on by itself (the card ready; modem_radio_auto)\n");
+				}
+			}
 		}
 		if (radio_on != radio_told) {
 			poke_ms = 3000;
@@ -3482,7 +4443,24 @@ restart:
 			const uint8_t power[6] = { radio_on ? 2 : 1, 0, 0, 0, 0, 0 };
 
 			radio_told = radio_on;
+			if (radio_on) {
+				static const uint8_t allow[1] = { 1 };
+
+				data_profiles_send();
+				(void)sit_request(SIT_ALLOW_DATA, allow, sizeof(allow));
+			}
+			if (radio_on) {
+				attach_apn_send();      /* (12-21) before the radio */
+				{
+					const uint8_t m[4] = { rat_mask & 0xff, (rat_mask >> 8) & 0xff, (rat_mask >> 16) & 0xff, rat_mask >> 24 };
+
+					(void)sit_request(0x074f, m, sizeof(m));
+				}
+			}
 			(void)sit_request(SIT_SET_RADIO_POWER, power, sizeof(power));
+			if (radio_on) {
+				radio_on_said();
+			}
 			(void)sit_request(SIT_GET_RADIO_POWER, NULL, 0);
 		}
 		if (ask_every_s != 0 && now_ms() - t0 >= 1000ull * ask_every_s) {
@@ -3617,6 +4595,20 @@ zuma_modem_init(void)
 	PE_parse_boot_argn("modem_ask_every", &ask_every_s, sizeof(ask_every_s));
 	PE_parse_boot_argn("modem_allow", &allow_networks, sizeof(allow_networks));
 	(void)PE_parse_boot_arg_str("modem_apn", attach_apn, sizeof(attach_apn));
+	PE_parse_boot_argn("modem_ntw_auto", &ntw_auto, sizeof(ntw_auto));
+	PE_parse_boot_argn("modem_sa", &sa_mode, sizeof(sa_mode));
+	PE_parse_boot_argn("modem_minimal", &modem_minimal, sizeof(modem_minimal));
+	if (modem_minimal) {
+		allow_networks = 0;     /* (skips the networks and the whole SIM-ready block: data modem, voice, VoNR, selection, SA, APN) */
+		printf("modem: minimal start: radio power alone, the modem left to its own settings\n");
+	}
+	PE_parse_boot_argn("modem_cc", cc_override, sizeof(cc_override));
+	PE_parse_boot_argn("modem_nr_after", &nr_after_radio, sizeof(nr_after_radio));
+	PE_parse_boot_argn("modem_rat_mask", &rat_mask, sizeof(rat_mask));
+	PE_parse_boot_argn("modem_usage", &usage_setting, sizeof(usage_setting));
+	PE_parse_boot_argn("modem_start_delay", &start_delay_s, sizeof(start_delay_s));
+	PE_parse_boot_argn("modem_radio_auto", &radio_auto, sizeof(radio_auto));
+	PE_parse_boot_argn("modem_carrier_id", carrier_id, sizeof(carrier_id));
 	/* (the caiman image says zmodem=N: "modem" belongs to the Qualcomm boards' driver, mpss.c) */
 	if (!PE_parse_boot_argn("zmodem", &steps, sizeof(steps)) || steps == 0) {
 		return;

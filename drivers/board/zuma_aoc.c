@@ -424,6 +424,8 @@ aoc_audio_cmd(const char *service, void *cmd, uint32_t len)
 	return got;
 }
 
+static uint32_t voice_amps;                     /* (12-21) the amplifiers held up by a call */
+
 /* ---- a sound through the AoC (aocplay=SECONDS with aoc=3): Google's ALSA driver's playback, by hand ------------------
  * prepare: CMD_AUDIO_OUTPUT_EP_SETUP (206) and EP_SETUP2 (298) for entry point 0 (audio_playback0); the route:
  * CMD_AUDIO_OUTPUT_BIND2 (271) to SINK_SPEAKER (TDM_0_RX: the two CS35L41s); start: CMD_AUDIO_OUTPUT_SOURCE (201) on; then
@@ -1170,7 +1172,7 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			if (muted || now - sounded > QUIET_BEFORE_OFF_US) {
-				if (on) {
+				if (on && !voice_amps) {        /* (12-21) a call keeps them up */
 					akita_amp_speaker(0);
 				}
 				aoc_stream(false, svc, r, ring, size, buffer);
@@ -2812,3 +2814,151 @@ akita_aoc_init(void)
 	thread_call_enter_delayed(start, deadline);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, akita_aoc_init);
+
+
+/*
+ * (12-21) Call audio: the modem's voice through the AoC, as Google's ALSA driver for a call (aoc_alsa_hw.c:
+ * aoc_telephony_mic_open / aoc_telephony_sink_open, aoc_set_audio_dsp_mode): the DSP in telephony mode (OUTPUT_DSP_MODE_SET
+ * 277, 2), the mic mask for voice (INPUT SET_PARAMETER 233, block 139, key 1), the built-in mics into the modem
+ * (INPUT_MODEM_INPUT_START_2 324: mic MODEM_MIC_INPUT_INDEX 0, AEC reference 0), the modem's downlink (source 8) bound to
+ * the speaker sink (OUTPUT_BIND2 271) at volume aocvoice_vol (SET_PARAMETER 209, 0-1000). Off: unbound, MODEM_INPUT_STOP
+ * (211), the DSP back to its mode before. Speakerphone for now: the earpiece needs its own gain (6) on the top amp alone.
+ * zuma_aoc_voice(on) from the modem driver (a call active / ended) or kern.hakios.aoc_voice=1/0; run on a thread call.
+ */
+static uint32_t aocvoice_steps = 0xdf, aocvoice_sink = 0, aocvoice_mic = 0;   /* (12-21) live switches */
+static uint32_t aocvoice_vol = 600, voice_want, voice_on, voice_dsp_before;
+static thread_call_t voice_tc;
+
+static void
+aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint32_t want = voice_want;
+
+	if (want == voice_on) {
+		return;
+	}
+	if (want) {
+		uint8_t g[9] = { 0 }, d[9] = { 0 }, m[18] = { 0 }, in[10] = { 0 }, b[11] = { 0 }, v[18] = { 0 };
+		uint32_t key = 1, val = 0xffff0100u, src = 8;
+
+		if ((aocvoice_steps & 1) && aoc_out_cmd("DSP_MODE_GET", g, sizeof(g), 278)) {
+			voice_dsp_before = g[8];
+		}
+		d[8] = 2;                               /* AUDIO_DSP_MODE_TELEPHONY */
+		if (aocvoice_steps & 1) {
+			(void)aoc_out_cmd("DSP_MODE_SET (telephony)", d, sizeof(d), 277);
+		}
+		m[8] = 139;                             /* ABLOCK_INPUT_PDM_MIC */
+		memcpy(m + 10, &key, 4);                /* voice */
+		memcpy(m + 14, &val, 4);
+		if (aocvoice_steps & 2) {
+			(void)aoc_in_cmd("SET_PARAMETER (voice mic mask)", m, sizeof(m), 233);
+		}
+		if (aocvoice_steps & 128) {
+			/* (12-21) "AoC Modem Downlink ASRC Mode" = 1 (omamobile's Pixel 9a route, calls heard both ways):
+			 * SET_PARAMETER block 19 (the modem mixer), component 15, key 1 */
+			uint8_t as[18] = { 0 };
+			uint32_t one = 1;
+
+			as[8] = 19;
+			as[9] = 15;
+			memcpy(as + 10, &one, 4);
+			memcpy(as + 14, &one, 4);
+			(void)aoc_out_cmd("SET_PARAMETER (modem downlink ASRC on)", as, sizeof(as), 209);
+		}
+		if (aocvoice_steps & 64) {
+			/* (12-21) Google's prepare_phonecall (EP5 prepared): "Binding modem to start audio flow" -- without it the
+			 * AoC's modem source never gets a sample from the modem (call 4: speaker up, silent) */
+			uint8_t ms[8] = { 0 };
+
+			(void)aoc_out_cmd("TELEPHONY_MODEM_START", ms, sizeof(ms), 256);
+		}
+		in[8] = (uint8_t)aocvoice_mic;          /* 0 MODEM_MIC_INPUT_INDEX: the built-in mics; 3 INCALL */
+		in[9] = 0;                              /* the AEC reference: the speaker */
+		if (aocvoice_steps & 4) {
+			(void)aoc_in_cmd("MODEM_INPUT_START_2 (built-in mics to the modem)", in, sizeof(in), 324);
+		}
+		b[8] = 8;                               /* the modem's downlink */
+		b[9] = (uint8_t)aocvoice_sink;          /* 0 SINK_SPEAKER */
+		b[10] = 1;
+		if (aocvoice_steps & 8) {
+			(void)aoc_out_cmd("BIND2 (modem downlink to the speaker)", b, sizeof(b), 271);
+		}
+		/*
+		 * (12-21) then the amplifiers, as for Darwin's sound: their PLL locks only once the AoC's TDM runs (the bind starts
+		 * it). The first call (11A69E2A) had them off: no sound, and the AoC answered nothing after the bind.
+		 */
+		delay(200 * 1000);
+		if ((aocvoice_steps & 16) && akita_amp_speaker != NULL && !voice_amps) {
+			int r = akita_amp_speaker(1);
+
+			voice_amps = r == 0;
+			printf("zuma aoc: call: the amplifiers %s\n", r == 0 ? "up" : "REFUSED");
+		}
+		v[8] = 16;                              /* the speaker sink's block */
+		memcpy(v + 10, &src, 4);
+		memcpy(v + 14, &aocvoice_vol, 4);
+		if (aocvoice_steps & 32) {
+			(void)aoc_out_cmd("SET_PARAMETER (call volume)", v, sizeof(v), 209);
+		}
+		printf("zuma aoc: CALL AUDIO ON (speaker, volume %u)\n", aocvoice_vol);
+	} else {
+		uint8_t b[11] = { 0 }, st[8] = { 0 }, d[9] = { 0 };
+
+		b[8] = 8;
+		b[9] = (uint8_t)aocvoice_sink;
+		b[10] = 0;
+		(void)aoc_out_cmd("BIND2 (modem downlink unbound)", b, sizeof(b), 271);
+		(void)aoc_in_cmd("MODEM_INPUT_STOP", st, sizeof(st), 211);
+		if (aocvoice_steps & 64) {
+			uint8_t ms[8] = { 0 };
+
+			(void)aoc_out_cmd("TELEPHONY_MODEM_STOP", ms, sizeof(ms), 257);
+		}
+		d[8] = (uint8_t)voice_dsp_before;
+		(void)aoc_out_cmd("DSP_MODE_SET (as before)", d, sizeof(d), 277);
+		if (voice_amps) {
+			voice_amps = 0;
+			akita_amp_speaker(0);
+		}
+		printf("zuma aoc: call audio off\n");
+	}
+	voice_on = want;
+}
+
+void zuma_aoc_voice(int on);
+void
+zuma_aoc_voice(int on)
+{
+	voice_want = on ? 1 : 0;
+	if (voice_tc == NULL) {
+		voice_tc = thread_call_allocate_with_options(aoc_voice_apply, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+	if (voice_tc != NULL) {
+		thread_call_enter(voice_tc);
+	}
+}
+
+static int
+aoc_voice_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = (int)voice_want;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	zuma_aoc_voice(value);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, aoc_voice, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, aoc_voice_sysctl, "I",
+    "1: call audio on (modem voice to the speaker, the mics to the modem), 0: off");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_vol, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_vol, 0, "call volume at the speaker, 0-1000");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_steps, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_steps, 0,
+    "call audio steps: 1 DSP mode, 2 mic mask, 4 mics to the modem, 8 bind, 16 amplifiers, 32 volume (crashes the AoC), 64 modem start, 128 modem downlink ASRC");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_sink, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_sink, 0, "call audio sink (0 speaker)");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_mic, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_mic, 0, "call mic source (0 built-in, 3 incall)");

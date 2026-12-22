@@ -279,7 +279,8 @@ extern int proc_suser(struct proc *p);
 
 /* the endpoint */
 #define EP_VENDOR_SAMSUNG       0x144du
-#define EP_BAR0_BUS             0x40000000u
+extern uint32_t zuma_pcie0_mem_bus;        /* (12-21) zuma_pcie0.c's boot-arg zpcie_bus */
+#define EP_BAR0_BUS             zuma_pcie0_mem_bus
 #define EP_MSI_CAP              0x50
 
 /* the pins (zumapro's banks: Google's pinctrl-gs.c, gpp17 comes before gpp16) */
@@ -322,6 +323,7 @@ struct toc_entry { char name[12]; uint32_t file_offset, load_address, size, crc,
 
 static unsigned toc_count;
 static unsigned int steps, step, listen_s = 20, link_sleep = 1, ask_every_s, radio_on, restarts, crash_after_s, use_irq = 1;
+static unsigned pktproc_on;
 static volatile uint8_t *ipc, *msi, *pktproc, *pin_base[CTL_COUNT], *doorbell;
 static struct zuma_modem_file *firmware;
 static struct toc_entry toc[TOC_ENTRIES];
@@ -1436,6 +1438,83 @@ queues_reset(void)
 	return rd(ipc, IPC_MAGIC) == MAGIC_IPC && rd(ipc, IPC_ACCESS) == 1;
 }
 
+/*
+ * (12-22) the modem's BARs: sized at the first link (memory decoding off meanwhile) and said. The AoC maps CPU
+ * 0x40000000 and 0x40400000 (512 KB each) for its "PCIe Modem Configuration": Linux's PCI core lays the BARs out
+ * largest first, each aligned to its size, from the window's start. Boot-arg modem_bars=1 does the same (else BAR0
+ * alone at the start, as before). The doorbell follows BAR0.
+ */
+extern uint32_t zuma_pcie0_mem_size;
+static unsigned modem_bars = 1;        /* (12-22: default on: call audio works with it) */
+static bool bars_sized;
+static uint64_t ep_bar_size[6];
+static uint32_t ep_bar_off[6];
+static bool ep_bar_64[6], ep_bar_set[6];
+
+static void
+endpoint_bars_size(void)
+{
+	uint32_t cmd = zuma_pcie0_ep_read(0x04);
+
+	bars_sized = true;
+	PE_parse_boot_argn("modem_bars", &modem_bars, sizeof(modem_bars));
+	zuma_pcie0_ep_write(0x04, cmd & ~0x3u);
+	for (unsigned i = 0; i < 6; i++) {
+		uint32_t r = 0x10 + 4 * i, old = zuma_pcie0_ep_read(r), v;
+
+		zuma_pcie0_ep_write(r, 0xffffffffu);
+		v = zuma_pcie0_ep_read(r);
+		zuma_pcie0_ep_write(r, old);
+		if (v == 0 || (v & 1) != 0) {
+			printf("modem: BAR%u: 0x%08x (none or I/O)\n", i, v);
+			continue;
+		}
+		if (((v >> 1) & 3) == 2 && i < 5) {
+			uint32_t old_hi = zuma_pcie0_ep_read(r + 4), hi;
+
+			zuma_pcie0_ep_write(r + 4, 0xffffffffu);
+			hi = zuma_pcie0_ep_read(r + 4);
+			zuma_pcie0_ep_write(r + 4, old_hi);
+			ep_bar_size[i] = ~(((uint64_t)hi << 32) | (v & ~0xfu)) + 1;
+			ep_bar_64[i] = true;
+		} else {
+			ep_bar_size[i] = (uint32_t)(~(v & ~0xfu) + 1);
+		}
+		printf("modem: BAR%u: 0x%08x: %llu KB%s%s\n", i, v, ep_bar_size[i] / 1024, ep_bar_64[i] ? ", 64-bit" : "",
+		    (v & 8) ? ", prefetchable" : "");
+		if (ep_bar_64[i]) {
+			i++;
+		}
+	}
+	zuma_pcie0_ep_write(0x04, cmd);
+	if (modem_bars) {
+		uint32_t off = 0;
+
+		for (;;) {
+			int best = -1;
+
+			for (unsigned i = 0; i < 6; i++) {
+				if (ep_bar_size[i] != 0 && !ep_bar_set[i] && (best < 0 || ep_bar_size[i] > ep_bar_size[best])) {
+					best = (int)i;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			ep_bar_set[best] = true;
+			off = (uint32_t)((off + ep_bar_size[best] - 1) & ~(ep_bar_size[best] - 1));
+			if (off + ep_bar_size[best] > zuma_pcie0_mem_size) {
+				printf("modem: BAR%d (%llu KB) does not fit the window: left out\n", best, ep_bar_size[best] / 1024);
+				ep_bar_size[best] = 0;
+				continue;
+			}
+			ep_bar_off[best] = off;
+			printf("modem: BAR%d at bus 0x%x (CPU 0x%x)\n", best, EP_BAR0_BUS + off, 0x40000000u + off);
+			off += (uint32_t)ep_bar_size[best];
+		}
+	}
+}
+
 /* the modem's configuration space after a link came up: its BAR0 where the window is, memory and mastering, its MSIs */
 static bool
 endpoint_setup(bool first)
@@ -1450,8 +1529,22 @@ endpoint_setup(bool first)
 		zuma_pcie0_ep_write(ep_pm_cap + 4, zuma_pcie0_ep_read(ep_pm_cap + 4) & ~0x3u);       /* D0 */
 		sleep_ms(10);
 	}
-	zuma_pcie0_ep_write(0x10, EP_BAR0_BUS);         /* (kept there at every start of the link, as Linux restores it) */
-	zuma_pcie0_ep_write(0x14, 0);
+	if (first && !bars_sized) {
+		endpoint_bars_size();
+	}
+	if (modem_bars && ep_bar_size[0] != 0) {
+		for (unsigned i = 0; i < 6; i++) {
+			if (ep_bar_size[i] != 0) {
+				zuma_pcie0_ep_write(0x10 + 4 * i, EP_BAR0_BUS + ep_bar_off[i]);
+				if (ep_bar_64[i]) {
+					zuma_pcie0_ep_write(0x14 + 4 * i, 0);
+				}
+			}
+		}
+	} else {
+		zuma_pcie0_ep_write(0x10, EP_BAR0_BUS);         /* (kept there at every start of the link, as Linux restores it) */
+		zuma_pcie0_ep_write(0x14, 0);
+	}
 	zuma_pcie0_ep_write(0x04, (zuma_pcie0_ep_read(0x04) & 0xffff0000u) | 0x6);
 	if (first) {
 		/* the MSI capability: where its writes go (the reserved page: the root complex catches them), four vectors, on */
@@ -1492,7 +1585,7 @@ endpoint_setup(bool first)
 		}
 	}
 	if (doorbell == NULL) {
-		doorbell = zuma_pcie0_window(DOORBELL_OFFSET, 0x1000);
+		doorbell = zuma_pcie0_window((modem_bars ? ep_bar_off[0] : 0) + DOORBELL_OFFSET, 0x1000);
 	}
 	link_up = doorbell != NULL;
 	return link_up;
@@ -1507,6 +1600,32 @@ endpoint_setup(bool first)
  */
 static volatile uint32_t irq_event, irq_msi_masked, irq_count[3], irq_storm;
 static bool irq_on, irq_attached;
+
+/*
+ * (12-22) the bus monitor's (ITMON) error lines, from the SoC tree's exynos-itmon node: SPIs 0x26b 0x270 0x274 0x278
+ * 0x254 0x26c 0x271 0x275 0x279 0x255 (level). Log only: no ITMON register is read; a line that fires is masked for
+ * good and said by the thread (is the modem's write into the AoC's voice window refused?). Boot-arg modem_itmon=0: off.
+ */
+static const uint32_t itmon_spi[10] = { 0x26b, 0x270, 0x274, 0x278, 0x254, 0x26c, 0x271, 0x275, 0x279, 0x255 };
+static volatile uint32_t itmon_hit[10];
+static volatile uint64_t itmon_when[10];
+static uint32_t itmon_said[10];
+static unsigned itmon_on = 1;
+static bool itmon_attached;
+
+static void
+itmon_interrupt(void *context, uint32_t intid)
+{
+	unsigned i = (unsigned)(uintptr_t)context;
+
+	gic_v3_spi_mask(intid);
+	if (i < 10) {
+		itmon_hit[i]++;
+		itmon_when[i] = mach_absolute_time();
+	}
+	irq_event = 1;
+	thread_wakeup((event_t)&irq_event);
+}
 
 static void
 modem_interrupt(void *context, uint32_t intid)
@@ -1545,6 +1664,18 @@ interrupts_on(void)
 		return;
 	}
 	irq_attached = true;
+	if (!itmon_attached) {
+		PE_parse_boot_argn("modem_itmon", &itmon_on, sizeof(itmon_on));
+		itmon_attached = true;
+		for (unsigned i = 0; itmon_on && i < 10; i++) {
+			if (gic_v3_spi_attach(itmon_spi[i] + 32, false, itmon_interrupt, (void *)(uintptr_t)i) != KERN_SUCCESS) {
+				printf("modem: ITMON: SPI 0x%x could not be attached\n", itmon_spi[i]);
+			}
+		}
+		if (itmon_on) {
+			printf("modem: ITMON: watching the bus monitor's 10 error lines (log only)\n");
+		}
+	}
 	wr(far, EINT_MASK_GPA5, rd(far, EINT_MASK_GPA5) & ~both);
 	irq_on = true;
 	printf("modem: %u: interrupts: the MSIs (%u), the modem's wake pin (%u) and active pin (%u); gpa5 CON 0x%08x\n",
@@ -1594,6 +1725,7 @@ link_held(void)
 	return link_hold != 0 && ((radio_on != 0 && cellular_sim == 5) || (ril_at != 0 && now_ms() - ril_at < HOLD_MS));
 }
 static unsigned int talk_ms = 0, poke_ms = 3000;
+static volatile unsigned in_call;        /* (12-21) the link kept up for a call's audio (AoC: "Unknown codec type (0xffffffff)") */
 
 static void
 link_follow(void)
@@ -1602,7 +1734,7 @@ link_follow(void)
 	int cp_wake = pin_get(&CP2AP_WAKEUP);
 
 	if (link_up) {
-		bool idle = cp_wake == 0 && !doorbell_owed && !link_held() && now_ms() - talked_at >= talk_ms && rd(ipc, IPC_FMT_TX_HEAD) == rd(ipc, IPC_FMT_TX_TAIL) &&
+		bool idle = cp_wake == 0 && !in_call && !doorbell_owed && !link_held() && now_ms() - talked_at >= talk_ms && rd(ipc, IPC_FMT_TX_HEAD) == rd(ipc, IPC_FMT_TX_TAIL) &&
 		    rd(ipc, IPC_RAW_TX_HEAD) == rd(ipc, IPC_RAW_TX_TAIL) && queue_used(&FMT_RX) == 0 && queue_used(&RAW_RX) == 0;
 
 		if (!idle) {
@@ -1620,7 +1752,7 @@ link_follow(void)
 			zuma_pcie0_down();
 			link_sleeps++;
 		}
-	} else if (cp_wake != 0) {
+	} else if (cp_wake != 0 || in_call) {     /* (12-21) a call: the AoC reads the modem's call info over the link */
 		uint64_t t0 = now_ms();
 
 		pin_out(&AP2CP_WAKEUP, 1, 5);
@@ -1667,6 +1799,50 @@ message_wait(uint32_t word, uint32_t wait_ms, const char *name)
 	}
 }
 
+#define PKTPROC_CP_BASE         0x20000000u     /* the modem's address of PKTPROC_PHYS */
+#define PKTPROC_PACKET          0x630u          /* max_packet_size of the info word, no padding */
+static unsigned dl_buffers = 1;         /* (12-21) boot-arg modem_dl_buffers */
+static uint32_t dl_done[4];
+static unsigned dl_seen, dl_said;
+
+/* (12-21) the downlink packets the modem put in the buffers: from our done to its rear; each buffer given back (fore) */
+static void
+pktproc_poll(void)
+{
+	static const uint32_t dl[4][3] = { { 0x20001000, 0xd80, 0x20100000 }, { 0x2000e800, 0xd80, 0x207c0000 },
+		{ 0x2001c000, 0xd80, 0x20e80000 }, { 0x20029800, 0xd80, 0x21540000 } };
+
+	if (!dl_buffers || !pktproc_on || pktproc == NULL) {
+		return;
+	}
+	for (unsigned q = 0; q < 4; q++) {
+		volatile uint8_t *info = pktproc + PKTPROC_DL_INFO + 4 + 20 * q;
+		uint32_t rear = rd(info, 16), n = dl[q][1];
+
+		for (unsigned k = 0; rear < n && dl_done[q] != rear && k < 256; k++) {
+			volatile uint8_t *e = pktproc + (dl[q][0] - PKTPROC_CP_BASE) + 16 * dl_done[q];
+			uint32_t addr = rd(e, 0), len = rd(e, 8) & 0xffff, ch = (rd(e, 12) >> 16) & 0xff;
+
+			dl_seen++;
+			if (addr >= dl[q][2] && addr + 48 <= PKTPROC_CP_BASE + PKTPROC_MAPPED && (dl_said < 60 || dl_seen % 200 == 0)) {
+				volatile uint8_t *data = pktproc + (addr - PKTPROC_CP_BASE);
+				uint32_t w0 = rd(data, 0), w1 = rd(data, 4), w10 = rd(data, 40);
+				unsigned version = (w0 & 0xff) >> 4, next = (w1 >> 16) & 0xff;
+
+				/* (only kinds: never an address) */
+				printf("modem: 9: downlink queue %u: packet %u, channel %u, %u bytes, IPv%u%s%u%s%u\n", q, dl_seen, ch, len,
+				    version, version == 6 ? " next header " : "", version == 6 ? next : 0,
+				    version == 6 && next == 58 ? " ICMPv6 type " : "", version == 6 && next == 58 ? (w10 & 0xff) : 0);
+				dl_said++;
+			}
+			wr(e, 0, dl[q][2] + PKTPROC_PACKET * dl_done[q]);
+			wr(e, 4, (dl_done[q] == 0 ? 0x80u << 8 : 0) | (dl_done[q] == n - 1 ? 0x08u << 8 : 0));
+			dl_done[q] = (dl_done[q] + 1) % n;
+			wr(info, 12, (rd(info, 12) + 1) % n);
+		}
+	}
+}
+
 /* the packet processor's two headers as Android leaves them (the modem's addresses of the rings); no buffer is given */
 static void
 pktproc_headers(bool uplink)
@@ -1675,6 +1851,18 @@ pktproc_headers(bool uplink)
 		{ 0x2001c000, 0xd80, 0x20e80000 }, { 0x20029800, 0xd80, 0x21540000 } };
 	static const uint32_t ul[2][3] = { { 0x21c01000, 0x6e0, 0x21c90000 }, { 0x21c0ec00, 0x370, 0x21e48000 } };
 
+	if (!pktproc_on) {
+		/*
+		 * (12-21) modem_pktproc=0: no packet processor, as omamobile's Pixel 7 Pro, whose IMS registered: the
+		 * info left empty (version 0, no queues) and capability 0x2, so the modem sends its packets through the
+		 * plain RAW queue, which is read. With 1 (Android's) the rings have no buffers of ours: nothing the
+		 * network sends on a data connection can reach us (the IMS setup's IPv6 prefix: status 2250).
+		 */
+		for (unsigned o = 0; o < 4 + 20 * 4; o += 4) {
+			wr(pktproc, (uplink ? PKTPROC_UL_INFO : PKTPROC_DL_INFO) + o, 0);
+		}
+		return;
+	}
 	if (!uplink) {
 		wr(pktproc, PKTPROC_DL_INFO, 0x00063054);       /* 4 queues, socket-buffer descriptors, own interrupts, 0x630 a packet */
 		for (unsigned q = 0; q < 4; q++) {
@@ -1685,6 +1873,25 @@ pktproc_headers(bool uplink)
 			wr(info, 8, dl[q][2]);
 			wr(info, 12, 0);        /* fore: no buffer of ours yet */
 			wr(info, 16, 0);        /* rear */
+			/*
+			 * (12-21) The downlink buffers, as Google's cpif without its buffer manager (link_rx_pktproc.c,
+			 * pktproc_fill_data_addr_without_bm): descriptor i of 16 bytes points at the queue's buffer + 0x630 * i
+			 * (no front padding), HEAD on the first, RINGEND on the last; fore = the last one, so all but one are
+			 * the modem's. Until now no buffer was given: nothing the network sent on a data connection could
+			 * reach us (the IMS setup's IPv6 router advertisement: status 2250).
+			 */
+			if (dl_buffers) {
+				for (uint32_t d = 0; d < dl[q][1]; d++) {
+					volatile uint8_t *e = pktproc + (dl[q][0] - PKTPROC_CP_BASE) + 16 * d;
+
+					wr(e, 0, dl[q][2] + PKTPROC_PACKET * d);
+					wr(e, 4, (d == 0 ? 0x80u << 8 : 0) | (d == dl[q][1] - 1 ? 0x08u << 8 : 0));
+					wr(e, 8, 0);
+					wr(e, 12, 0);
+				}
+				wr(info, 12, dl[q][1] - 1);
+				dl_done[q] = 0;
+			}
 		}
 	} else {
 		for (unsigned q = 0; q < 2; q++) {
@@ -1721,6 +1928,7 @@ static bool sit_request(unsigned id, const uint8_t *parameters, uint32_t len);
 static uint32_t ntw_auto = 1;
 static uint32_t sa_mode;
 static uint32_t modem_minimal;  /* (12-21) boot-arg modem_minimal=1: as the S20 port -- radio on, nothing else said */
+static unsigned pktproc_on_init = 1;   /* (12-21) boot-arg and sysctl modem_pktproc: read at each modem start */
 static unsigned radio_auto = 1;        /* (12-21) boot-arg modem_radio_auto */
 static bool radio_auto_done;
 static uint64_t sim_ready_ms;
@@ -2123,6 +2331,229 @@ slot_map_sysctl SYSCTL_HANDLER_ARGS
 	*(unsigned *)arg1 = value;
 	return 0;
 }
+/*
+ * (12-21) IMS registration on the IMS connection, as omamobile's ims.py (stock's RegistrationAdaptor): the hidden menu, the
+ * OMA-DM menu, then AIMS_ADD_PDN_INFO (0x0d08) with the connection's own addresses, its P-CSCF and DNS from the setup
+ * answer. kern.hakios.modem_ims_register=1, root. Nothing of the addresses is ever printed.
+ */
+static unsigned call_id = 1;
+static unsigned call_audio = 1;         /* (12-21) boot-arg modem_call_audio */
+extern void zuma_aoc_voice(int on);
+
+/*
+ * (12-21) kern.hakios.modem_call, root: "a" answers the ringing call (AIMS_ANSWER {1, 1, 0}: voice, audio both ways),
+ * "h" hangs up (AIMS_HANGUP {call id, 1, 0}), "d" + number dials (AIMS_DIAL, 679 bytes: voice 1, default CLIR, the
+ * number's length and digits). Only numbers the owner gives. The number is never printed.
+ */
+static int
+call_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	static char text[40];
+	static uint8_t dial[679];
+	int error;
+
+	text[0] = 0;
+	error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (text[0] == 'a' && text[1] == 0) {
+		const uint8_t answer[6] = { 1, 0, 1, 0, 0, 0 };
+
+		printf("modem: 9: CALL: answering call id %u\n", call_id);
+		sit_test_id = 0x0d02;
+		return sit_request(0x0d02, answer, sizeof(answer)) ? 0 : EIO;
+	}
+	if (text[0] == 'h' && text[1] == 0) {
+		const uint8_t hang[3] = { (uint8_t)call_id, 1, 0 };
+
+		printf("modem: 9: CALL: hanging up call id %u\n", call_id);
+		sit_test_id = 0x0d03;
+		return sit_request(0x0d03, hang, sizeof(hang)) ? 0 : EIO;
+	}
+	if (text[0] == 'd') {
+		size_t l = strlen(text + 1);
+
+		if (l < 1 || l > 30) {
+			return EINVAL;
+		}
+		for (size_t i = 1; i <= l; i++) {
+			if (!((text[i] >= '0' && text[i] <= '9') || text[i] == '+' || text[i] == '*' || text[i] == '#')) {
+				return EINVAL;
+			}
+		}
+		bzero(dial, sizeof(dial));
+		dial[0] = 1;                    /* voice */
+		dial[2] = 0;                    /* CLIR: the network's default */
+		dial[3] = (uint8_t)l;
+		dial[4] = 0;                    /* (the length is u16 at 3) */
+		memcpy(dial + 5, text + 1, l);
+		printf("modem: 9: CALL: dialing (%zu digits)\n", l);
+		sit_test_id = 0x0d00;
+		return sit_request(0x0d00, dial, sizeof(dial)) ? 0 : EIO;
+	}
+	return EINVAL;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_call, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, call_sysctl, "A",
+    "a: answer, h: hang up, d<number>: dial");
+
+static uint8_t ims_resp[300];
+static uint32_t ims_resp_len;
+
+static unsigned
+pcscf_pick(const uint8_t *r, uint32_t len, unsigned size, uint8_t out[3][16])
+{
+	unsigned n = 0;
+	uint32_t at[8];
+	unsigned count = 0;
+
+	if (size == 4) {
+		if (r[0x42] == 1 || r[0x42] == 3) {
+			at[count++] = 0x43; at[count++] = 0x47; at[count++] = 0x4b;
+		}
+		if (len >= 0xea && r[0x84] >= 2) {
+			for (uint32_t o = 0x86; o < 0x9a; o += 4) {
+				at[count++] = o;
+			}
+		}
+	} else {
+		if (r[0x42] == 2 || r[0x42] == 3) {
+			at[count++] = 0x4f; at[count++] = 0x5f; at[count++] = 0x6f;
+		}
+		if (len >= 0xea && r[0x84] >= 2) {
+			for (uint32_t o = 0x9a; o < 0xea && count < 8; o += 16) {
+				at[count++] = o;
+			}
+		}
+	}
+	for (unsigned i = 0; i < count && n < 3; i++) {
+		bool zero = true, again = false;
+
+		for (unsigned b = 0; b < size; b++) {
+			zero = zero && r[at[i] + b] == 0;
+		}
+		for (unsigned k = 0; k < n; k++) {
+			again = again || memcmp(out[k], r + at[i], size) == 0;
+		}
+		if (!zero && !again) {
+			memcpy(out[n++], r + at[i], size);
+		}
+	}
+	return n;
+}
+
+static int
+ims_register_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	static uint8_t body[800], menu[256];
+	unsigned value = 0, m = 3, b = 0, n4, n6, ip_type;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+	const uint8_t *r = ims_resp;
+	uint8_t p4[3][16], p6[3][16];
+	bool v4 = false, v6 = false;
+	static const struct { uint16_t tag; const char *text; } words[] = { { 772, "Google" }, { 773, "Pixel 9 Pro" },
+		{ 775, "iTensor" }, { 776, "iOS" }, { 519, "Google Pixel 9 Pro / iTensor" } };
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (value != 1 || ims_resp_len < 132) {
+		return ENOENT;          /* (no IMS connection up yet) */
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		v4 = v4 || r[5 + i] != 0;
+	}
+	for (unsigned i = 0; i < 16; i++) {
+		v6 = v6 || r[9 + i] != 0;
+	}
+	ip_type = ((r[4] == 1 || r[4] == 3) && v4 ? 1 : 0) | ((r[4] == 2 || r[4] == 3) && v6 ? 2 : 0);
+	n4 = (ip_type & 1) ? pcscf_pick(r, ims_resp_len, 4, p4) : 0;
+	n6 = (ip_type & 2) ? pcscf_pick(r, ims_resp_len, 16, p6) : 0;
+	printf("modem: 9: IMS: IP type %u, P-CSCF %u IPv4 and %u IPv6\n", ip_type, n4, n6);
+	if (ip_type == 0 || n4 + n6 == 0) {
+		return EINVAL;          /* (stock never sends ADD_PDN without a P-CSCF: the modem fails it for good, status 5) */
+	}
+	/* the hidden menu: five integers 30, then the device's words, each "##"-ended */
+	for (unsigned t = 0; t < 5; t++) {
+		const uint16_t tags[5] = { 523, 527, 529, 531, 533 };
+
+		menu[m++] = tags[t] & 0xff; menu[m++] = tags[t] >> 8;
+		menu[m++] = 30; menu[m++] = 0; menu[m++] = 0; menu[m++] = 0;
+	}
+	for (unsigned w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+		size_t l = strlen(words[w].text);
+
+		menu[m++] = words[w].tag & 0xff; menu[m++] = words[w].tag >> 8;
+		memcpy(menu + m, words[w].text, l); m += l;
+		menu[m++] = '#'; menu[m++] = '#';
+	}
+	menu[0] = 0; menu[1] = (m - 3) & 0xff; menu[2] = (m - 3) >> 8;
+	(void)sit_request(0x0d07, menu, m);
+	{
+		const uint8_t oma[9] = { 0, 6, 0, 777 & 0xff, 777 >> 8, 1, 0, 0, 0 };
+
+		(void)sit_request(0x0d07, oma, sizeof(oma));
+	}
+	/* ADD_PDN_INFO */
+	bzero(body, sizeof(body));
+	body[b++] = 2;                  /* the PDN category: IMS */
+	body[b++] = (uint8_t)ip_type;
+	if (ip_type & 1) {
+		memcpy(body + b, r + 5, 4);
+	}
+	b += 4;
+	if (ip_type & 2) {
+		memcpy(body + b, r + 9, 16);
+	}
+	b += 16;
+	{
+		const uint8_t f[8] = { 17, 0, 0, 1, 0, 0, 35, 0 };   /* HD internet, operator, normal, new PDN, no auto-config x2, offering 35 (u16) */
+
+		memcpy(body + b, f, 8); b += 8;
+	}
+	body[b++] = 0;                  /* registration type */
+	body[b++] = 0;                  /* init type */
+	body[b++] = 1;                  /* cellular */
+	b += 6;                         /* Wi-Fi MAC */
+	body[b++] = (uint8_t)n4;
+	for (unsigned i = 0; i < n4; i++) {
+		memcpy(body + b, p4[i], 4); b += 4;
+	}
+	body[b++] = (uint8_t)n6;
+	for (unsigned i = 0; i < n6; i++) {
+		memcpy(body + b, p6[i], 16); b += 16;
+	}
+	for (unsigned k = 0; k < 2; k++) {
+		const uint32_t a4 = k ? 0x2e : 0x1a, a6 = k ? 0x32 : 0x1e;
+
+		if (ip_type & 1) {
+			memcpy(body + b, r + a4, 4);
+		}
+		b += 4;
+		if (ip_type & 2) {
+			memcpy(body + b, r + a6, 16);
+		}
+		b += 16;
+	}
+	b += 80;                        /* Wi-Fi location, emergency timer, network, RCS masks, E911 AID: zero */
+	body[b++] = 12; body[b++] = 0;  /* the 500-byte extension: 12, then {1, 8, u64 0}, then zeros */
+	body[b++] = 1; body[b++] = 0; body[b++] = 8; body[b++] = 0;
+	b += 8 + 488;
+	printf("modem: 9: IMS: hidden menus and ADD_PDN_INFO (%u bytes) sent\n", b);
+	sit_test_id = 0x0d08;
+	return sit_request(0x0d08, body, b) ? 0 : EIO;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_ims_register, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, ims_register_sysctl, "I",
+    "1: IMS registration on the IMS connection (hidden menus, ADD_PDN_INFO)");
+
 /*
  * (12-20) a test: one SIT request by hand, root only -- "ID [BYTE ...]" in hex (e.g. "704" or "74f 1f 00 00 00"); its answer is
  * shown in the log. Never for requests that carry the card's numbers.
@@ -3481,6 +3912,9 @@ frames_say(const struct queue *q)
 			    id == sit_test_id))) {
 				shown = 0;
 			}
+			if (id == 0x0600 || id == 0x0602 || id == 0x0604) {
+				shown = shown < 17 ? shown : 17;  /* (12-21) data connections: status, CID, active, type only; never addresses */
+			}
 		}
 		text[0] = 0;
 		for (uint32_t i = 0; i < shown; i++) {
@@ -3493,8 +3927,41 @@ frames_say(const struct queue *q)
 			if (type == 2 && id == SIT_IND_SIGNAL_STRENGTH) {
 				/* (once a second while a cell is heard: only a change is said, by sit_understand) */
 			} else if (type == 1 && length >= 12) {
+				if (id == 0x0600 && (payload[10] | payload[11] << 8) == 0 && length - 12 >= 132 && length - 12 <= sizeof(ims_resp) &&
+				    (payload[12] | payload[13] << 8) == 0 && payload[14] == 2 && payload[15] != 0) {
+					/* (12-21) the IMS connection is up (CID 2): its answer kept for ADD_PDN_INFO; its addresses never said */
+					memcpy(ims_resp, payload + 12, length - 12);
+					ims_resp_len = length - 12;
+					printf("modem: 9: IMS connection up (CID 2, PDP type %u); kept for kern.hakios.modem_ims_register\n", payload[16]);
+				}
 				printf("modem: %u: SIM stack %u: answer 0x%04x %s (token 0x%x, error %u), %u bytes:%s\n", step, channel - CH_RIL + 1, id,
 				    name, payload[6] | payload[7] << 8, payload[10] | payload[11] << 8, length - head, shown > head ? text + 3 * head : " (not shown)");
+			} else if (type == 2 && id == 0x0d01 && length >= 13) {
+				/* (12-21) IND_AIMS_CALL_RING: type u16, call id, number length u16, number -- the number NEVER said */
+				call_id = payload[10];
+				printf("modem: 9: CALL: ringing (incoming), call id %u, type %u\n", payload[10], payload[8] | payload[9] << 8);
+			} else if (type == 2 && id == 0x0d04 && length >= 16) {
+				/* (12-21) IND_AIMS_CALL_STATUS: type u16, call id, state, multiparty, users, ..., cause at 15 */
+				static const char *const states[9] = { "active", "held", "dialing", "ringing out", "ringing in", "waiting",
+					"ENDED", "held", "active" };
+
+				call_id = payload[10];
+				printf("modem: 9: CALL: call id %u %s (state %u, cause %u)\n", payload[10],
+				    payload[11] <= 8 ? states[payload[11]] : "?", payload[11], payload[15]);
+				if (payload[11] == 0 || payload[11] == 8 || payload[11] == 2 || payload[11] == 3) {
+					in_call = 1;            /* dialing/ringing out/active: the link stays up */
+				} else if (payload[11] == 6) {
+					in_call = 0;
+				}
+				if (call_audio && (payload[11] == 0 || payload[11] == 8)) {
+					zuma_aoc_voice(1);      /* (12-21) the call's audio through the AoC */
+				} else if (call_audio && payload[11] == 6) {
+					zuma_aoc_voice(0);
+				}
+			} else if (type == 2 && id == 0x0d05 && length >= 16) {
+				/* (12-21) IND_AIMS_REGISTRATION: state (2 VoLTE registered), features (bit 0 voice, 1 SMS), status; never the URI */
+				printf("modem: 9: IMS registration: state %u, features 0x%x, status %u (%s)\n", payload[8], payload[9],
+				    payload[14] | payload[15] << 8, payload[8] == 2 ? "VoLTE REGISTERED" : payload[8] == 1 ? "not registered" : "other");
 			} else if (id == SIT_OEM_IND_CARRIER_INFO) {
 				/* (the card's numbers are in it -- ICCID, IMSI --: NEVER printed) */
 				printf("modem: %u: SIM stack %u: indication 0x%04x (whose card it is), %u bytes not shown\n", step, channel - CH_RIL + 1,
@@ -3828,6 +4295,7 @@ raw_serve(void)
 	if (payload == NULL && (payload = kalloc_data(2048, Z_WAITOK)) == NULL) {
 		return;
 	}
+	pktproc_poll();
 	for (;;) {
 		uint8_t channel = 0;
 		uint32_t length = 0;
@@ -4167,7 +4635,7 @@ restart:
 		return;
 	}
 	pktproc_headers(false);
-	wr(ipc, IPC_AP_CAP0, AP_CAPABILITIES);
+	wr(ipc, IPC_AP_CAP0, pktproc_on ? AP_CAPABILITIES : 0x2u);
 	wr(ipc, IPC_AP_CAP1, 0);
 	message(MSG_PIF_INIT_DONE);
 	if (!message_wait(MSG_PHONE_START, 15000, "PHONE_START")) {
@@ -4175,8 +4643,8 @@ restart:
 		boot_log_say();
 		return;
 	}
-	printf("modem: 6: capabilities: ours 0x%x, the modem's 0x%x%s\n", AP_CAPABILITIES, rd(ipc, IPC_CP_CAP0),
-	    (AP_CAPABILITIES & ~rd(ipc, IPC_CP_CAP0)) != 0 ? " -- IT LACKS ONE OF OURS" : "");
+	printf("modem: 6: capabilities: ours 0x%x, the modem's 0x%x%s\n", pktproc_on ? AP_CAPABILITIES : 0x2u, rd(ipc, IPC_CP_CAP0),
+	    ((pktproc_on ? AP_CAPABILITIES : 0x2u) & ~rd(ipc, IPC_CP_CAP0)) != 0 ? " -- IT LACKS ONE OF OURS" : "");
 	printf("modem: 6: the uplink header as the modem left it: 0x%x 0x%x\n", rd(pktproc, PKTPROC_UL_INFO), rd(pktproc, PKTPROC_UL_INFO + 4));
 	pktproc_headers(true);
 	if (!queues_reset()) {
@@ -4358,6 +4826,16 @@ restart:
 			irq_msi_masked = 0;
 			gic_v3_spi_unmask(INTID_MSI0);
 		}
+		for (unsigned i = 0; i < 10; i++) {
+			if (itmon_hit[i] != itmon_said[i]) {
+				uint64_t ns;
+
+				itmon_said[i] = itmon_hit[i];
+				absolutetime_to_nanoseconds(itmon_when[i], &ns);
+				printf("modem: ITMON: bus error line SPI 0x%x fired at %llu ms (in a call: %u): masked\n",
+				    itmon_spi[i], ns / 1000000ull, (unsigned)in_call);
+			}
+		}
 		if (irq_storm > 1) {
 			printf("modem: 9: the interrupt of the modem's %s pin fired without end: masked, by the clock from here\n",
 			    irq_storm == 2 ? "wake" : "active");
@@ -4398,6 +4876,12 @@ restart:
 				return;
 			}
 			printf("modem: 9: starting it again (%u)\n", restarts);
+			if (radio_auto) {
+				/* (12-21) the radio on again once the new modem has the card (else it stayed told "on": never sent) */
+				radio_on = 0;
+				radio_auto_done = false;
+				sim_ready_ms = 0;
+			}
 			goto restart;
 		}
 		frames_say(&FMT_RX);
@@ -4532,6 +5016,7 @@ modem_run_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_run, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0, modem_run_sysctl, "I",
     "root: start the modem, steps 1 to N (zuma_modem.c)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_listen, CTLFLAG_RW | CTLFLAG_LOCKED, &listen_s, 0, "the seconds step 8 listens");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_pktproc, CTLFLAG_RW | CTLFLAG_LOCKED, &pktproc_on, 0, "1: the packet processor (Android), 0: packets through the RAW queue; read at each modem start");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, modem_radio, CTLFLAG_RW | CTLFLAG_LOCKED, &radio_on, 0, "1: the radio on, 0: off (from step 8 on)");
 
 /*
@@ -4608,6 +5093,10 @@ zuma_modem_init(void)
 	PE_parse_boot_argn("modem_usage", &usage_setting, sizeof(usage_setting));
 	PE_parse_boot_argn("modem_start_delay", &start_delay_s, sizeof(start_delay_s));
 	PE_parse_boot_argn("modem_radio_auto", &radio_auto, sizeof(radio_auto));
+	PE_parse_boot_argn("modem_call_audio", &call_audio, sizeof(call_audio));
+	PE_parse_boot_argn("modem_dl_buffers", &dl_buffers, sizeof(dl_buffers));
+	pktproc_on = pktproc_on_init;
+	PE_parse_boot_argn("modem_pktproc", &pktproc_on, sizeof(pktproc_on));
 	PE_parse_boot_argn("modem_carrier_id", carrier_id, sizeof(carrier_id));
 	/* (the caiman image says zmodem=N: "modem" belongs to the Qualcomm boards' driver, mpss.c) */
 	if (!PE_parse_boot_argn("zmodem", &steps, sizeof(steps)) || steps == 0) {

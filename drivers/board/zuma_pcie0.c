@@ -53,8 +53,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define PCIE0_CFG               0x40ffe000ULL
 #define PCIE0_CFG_SIZE          0x2000u
 #define PCIE0_MEM               0x40000000ULL   /* = bus 0x14e00000; Android opens 2 MB of it */
-#define PCIE0_MEM_BUS           0x40000000u     /* (the 8a: 0x14e00000) */
-#define PCIE0_MEM_SIZE          0x00200000u
+#define PCIE0_MEM_BUS           zuma_pcie0_mem_bus
+/* (12-21) boot-arg zpcie_bus=ADDR: the bus address of the modem's window (default Android's 0x14e00000; before 0x40000000) */
+uint32_t zuma_pcie0_mem_bus = 0x14e00000u;     /* (12-22 default: Android's; call audio needs the layout) */
+#define PCIE0_MEM_SIZE          zuma_pcie0_mem_size
+/* (12-22) boot-arg zpcie_size: the window's size (default 2 MB as Android's driver; the SoC tree's range is 0xff0000) */
+uint32_t zuma_pcie0_mem_size = 0x00ff0000u;    /* (12-22 default: the whole range; the AoC reads BAR0 at +4 MB) */
 #define PCIE0_SYSMMU            0x12060000ULL
 #define PCIE0_S2MPU             0x12090000ULL
 #define PCIE0_MSI_TARGET        0xf6200000u     /* cp_msi_rmem: the address the modem's MSIs are written to */
@@ -572,6 +576,19 @@ zuma_pcie0_up(unsigned gen)
 	wr(elbi, ELBI_IRQ1, rd(elbi, ELBI_IRQ1));
 	wr(elbi, ELBI_IRQ2, rd(elbi, ELBI_IRQ2));
 	atu_region(0, ATU_TYPE_CFG0, PCIE0_CFG, PCIE0_CFG + PCIE0_CFG_SIZE - 1, 0x01000000);       /* bus 1, device 0 */
+	{
+		static bool said;
+
+		if (!said) {
+			said = true;
+			PE_parse_boot_argn("zpcie_bus", &zuma_pcie0_mem_bus, sizeof(zuma_pcie0_mem_bus));
+			PE_parse_boot_argn("zpcie_size", &zuma_pcie0_mem_size, sizeof(zuma_pcie0_mem_size));
+			if (zuma_pcie0_mem_size < 0x10000u || zuma_pcie0_mem_size > 0xff0000u) {
+				zuma_pcie0_mem_size = 0x00200000u;
+			}
+			printf("pcie0: the modem's window at bus 0x%x, 0x%x bytes\n", zuma_pcie0_mem_bus, zuma_pcie0_mem_size);
+		}
+	}
 	atu_region(1, ATU_TYPE_MEM, PCIE0_MEM, PCIE0_MEM + PCIE0_MEM_SIZE - 1, PCIE0_MEM_BUS);
 	wr(elbi, ELBI_XFER_PENDING, 0);
 	/* the MSIs: where the modem's writes are caught, no MSI on the wrapper's own line, vectors 0 and 4 to 7 of group 0 */

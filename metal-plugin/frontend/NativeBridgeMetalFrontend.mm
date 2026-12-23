@@ -4946,6 +4946,33 @@ static id argumentEncoder(NmbArgumentEncoder *handle,const char *what) {
     if(state)return state;
    }
   }
+  // (2026-12-22) A render pipeline whose shaders read function constants nobody set (Weather's VFX sky: particle_quad_vert,
+  // bloom_threshold, composite, post_process, fragment_skybox_texture1d -- "NeedsInput(FunctionConstant { index: N })"): Apple's
+  // Metal takes an unset constant as not defined; once more, as compute pipelines already do, with those constants zero.
+  {
+   static thread_local bool zeroRestRetry;
+   if(!zeroRestRetry && [lastError() containsString:@"FunctionConstant"]) {
+    NBFunction *v=nil,*fr=nil;
+    if([(id)d.vertexFunction isKindOfClass:[NBFunction class]] && ((NBFunction *)d.vertexFunction).library)
+     v=(NBFunction *)[((NBFunction *)d.vertexFunction).library nb_newFunctionWithName:d.vertexFunction.name
+        constantValues:((NBFunction *)d.vertexFunction).constantValues zeroRest:YES error:nil];
+    if([(id)d.fragmentFunction isKindOfClass:[NBFunction class]] && ((NBFunction *)d.fragmentFunction).library)
+     fr=(NBFunction *)[((NBFunction *)d.fragmentFunction).library nb_newFunctionWithName:d.fragmentFunction.name
+        constantValues:((NBFunction *)d.fragmentFunction).constantValues zeroRest:YES error:nil];
+    if(v || fr) {
+     MTLRenderPipelineDescriptor *again=[d copy];
+     if(v)again.vertexFunction=(id<MTLFunction>)v;
+     if(fr)again.fragmentFunction=(id<MTLFunction>)fr;
+     zeroRestRetry=true;
+     id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:again options:options reflection:reflection error:error];
+     zeroRestRetry=false;
+     static std::atomic<int> toldZero{0};
+     if(toldZero.fetch_add(1)<16)NBLOG(@"native-metal: render pipeline %@/%@ again with unset constants zero: %@",d.vertexFunction.name,
+        d.fragmentFunction.name,state?@"made":lastError());
+     if(state){gZeroRest++;return state;}
+    }
+   }
+  }
   NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
       (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
   static std::atomic<int> told{0};

@@ -84,3 +84,7 @@ Firmware and binaries of others are not repository content; `tools/check-publish
 Apple's Darwin files and shaders, Qualcomm/Xiaomi firmware (ADSP, GPU, Wi-Fi, Bluetooth, touch), device trees,
 prebuilt UEFI drivers, and the touch firmware header `focaltech_fw.h`
 (make it from your own phone with `tools/mk-focaltech-fw.py`).
+
+caiman telephony (`darwin/userland/telephony/`): `telephonyd.m` is a port of Jesvi-iOS `tools/cellular/telephonyd`
+(MIT, jesvi-eulah/Jesvi-iOS); `userland/userland/src/cell_sb.h` follows Jesvi-iOS `userland/src/cell_sb.h` (MIT).
+The modem's data-call and ring layouts follow omamobile (MIT) `data_call.py` and `calls.py`.

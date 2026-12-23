@@ -57,6 +57,7 @@
 #include <miscfs/devfs/devfs.h>
 #include <kern/kalloc.h>
 #include <sys/kauth.h>
+#include <libkern/OSAtomic.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 
@@ -66,7 +67,8 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern int akita_trusty_aoc_cmd(uint32_t cmd, uint32_t *state);
 extern int akita_amp_speaker(int on) __attribute__((weak));       /* drivers/audio (amp=2): the CS35L41s */
-extern int akita_amp_variant(int k) __attribute__((weak));        /* (their audio port set up the K-th way: a listening test) */
+extern int akita_amp_variant(int k) __attribute__((weak));
+extern int akita_amp_earpiece(int on) __attribute__((weak));     /* (12-22) the top amplifier alone, gain 6 */        /* (their audio port set up the K-th way: a listening test) */
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority,
     thread_t *new_thread);
 
@@ -1162,7 +1164,7 @@ aoc_sound_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 
 			/* the amplifiers: on while there is sound, off after three seconds of silence and while Darwin's volume is 0 */
-			if (akita_amp_speaker && !on && !tried && !muted && sound_now) {
+			if (akita_amp_speaker && !on && !tried && !muted && sound_now && !voice_amps) {     /* (12-22: not over a call's) */
 				tried = true;           /* (once a stream: they may refuse -- speaker=1 not given) */
 				on = akita_amp_speaker(1) == 0;
 				starts += on;
@@ -2828,13 +2830,55 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, akita_aoc_init);
 static uint32_t aocvoice_steps = 0xdf, aocvoice_sink = 0, aocvoice_mic = 0;   /* (12-21) live switches */
 static uint32_t aocvoice_vol = 600, voice_want, voice_on, voice_dsp_before;
 static thread_call_t voice_tc;
+/*
+ * (12-22) The call's route: 0 the earpiece (the top amplifier alone, akita_amp_earpiece), 1 the speakers (both, as
+ * before). kern.hakios.aoc_voice_route, written by iOS's call route (libhakios-callroute in callservicesd and
+ * InCallService) and switched at once during a call; every call starts on the earpiece.
+ */
+static uint32_t aocvoice_route, voice_amps_route;
+static volatile UInt32 voice_busy, voice_again;
 
 static void
-aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+voice_amps_down(void)
+{
+	if (!voice_amps) {
+		return;
+	}
+	voice_amps = 0;
+	if (voice_amps_route == 0 && akita_amp_earpiece != NULL) {
+		akita_amp_earpiece(0);
+	} else {
+		akita_amp_speaker(0);
+	}
+}
+
+static void
+voice_amps_up(uint32_t route)
+{
+	int r;
+
+	if (route == 0 && akita_amp_earpiece != NULL) {
+		akita_amp_speaker(0);                   /* (a ringtone may still hold both up: the bottom one must be off) */
+		r = akita_amp_earpiece(1);
+	} else {
+		route = 1;
+		r = akita_amp_speaker(1);
+	}
+	voice_amps = r == 0;
+	voice_amps_route = route;
+	printf("zuma aoc: call: %s %s\n", route ? "the speakers" : "the earpiece", r == 0 ? "up" : "REFUSED");
+}
+
+static void
+aoc_voice_apply_once(void)
 {
 	uint32_t want = voice_want;
 
 	if (want == voice_on) {
+		if (voice_on && voice_amps && aocvoice_route != voice_amps_route) {
+			voice_amps_down();
+			voice_amps_up(aocvoice_route);
+		}
 		return;
 	}
 	if (want) {
@@ -2890,10 +2934,7 @@ aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 		 */
 		delay(200 * 1000);
 		if ((aocvoice_steps & 16) && akita_amp_speaker != NULL && !voice_amps) {
-			int r = akita_amp_speaker(1);
-
-			voice_amps = r == 0;
-			printf("zuma aoc: call: the amplifiers %s\n", r == 0 ? "up" : "REFUSED");
+			voice_amps_up(aocvoice_route);
 		}
 		v[8] = 16;                              /* the speaker sink's block */
 		memcpy(v + 10, &src, 4);
@@ -2901,7 +2942,7 @@ aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 		if (aocvoice_steps & 32) {
 			(void)aoc_out_cmd("SET_PARAMETER (call volume)", v, sizeof(v), 209);
 		}
-		printf("zuma aoc: CALL AUDIO ON (speaker, volume %u)\n", aocvoice_vol);
+		printf("zuma aoc: CALL AUDIO ON (%s, volume %u)\n", voice_amps_route ? "speakers" : "earpiece", aocvoice_vol);
 	} else {
 		uint8_t b[11] = { 0 }, st[8] = { 0 }, d[9] = { 0 };
 
@@ -2917,13 +2958,27 @@ aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 		}
 		d[8] = (uint8_t)voice_dsp_before;
 		(void)aoc_out_cmd("DSP_MODE_SET (as before)", d, sizeof(d), 277);
-		if (voice_amps) {
-			voice_amps = 0;
-			akita_amp_speaker(0);
-		}
+		voice_amps_down();
+		aocvoice_route = 0;                     /* (the next call starts on the earpiece) */
 		printf("zuma aoc: call audio off\n");
 	}
 	voice_on = want;
+}
+
+static void
+aoc_voice_apply(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	do {
+		if (!OSCompareAndSwap(0, 1, &voice_busy)) {
+			voice_again = 1;                /* (the one running goes round again) */
+			return;
+		}
+		do {
+			voice_again = 0;
+			aoc_voice_apply_once();
+		} while (voice_again);
+		voice_busy = 0;
+	} while (voice_again);
 }
 
 void zuma_aoc_voice(int on);
@@ -2957,6 +3012,29 @@ aoc_voice_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, aoc_voice, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, aoc_voice_sysctl, "I",
     "1: call audio on (modem voice to the speaker, the mics to the modem), 0: off");
+static int
+aoc_voice_route_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = (int)aocvoice_route;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	if (proc_suser(current_proc()) != 0 && kauth_cred_getuid(kauth_cred_get()) != 501) {
+		return EPERM;
+	}
+	aocvoice_route = (uint32_t)value;
+	printf("zuma aoc: call route: the %s asked\n", value ? "speakers" : "earpiece");
+	zuma_aoc_voice((int)voice_want);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, aoc_voice_route, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    aoc_voice_route_sysctl, "I", "the call's route: 0 the earpiece, 1 the speakers (mobile may write it)");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_vol, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_vol, 0, "call volume at the speaker, 0-1000");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, aoc_voice_steps, CTLFLAG_RW | CTLFLAG_LOCKED, &aocvoice_steps, 0,
     "call audio steps: 1 DSP mode, 2 mic mask, 4 mics to the modem, 8 bind, 16 amplifiers, 32 volume (crashes the AoC), 64 modem start, 128 modem downlink ASRC");

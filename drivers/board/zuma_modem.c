@@ -1804,6 +1804,8 @@ message_wait(uint32_t word, uint32_t wait_ms, const char *name)
 static unsigned dl_buffers = 1;         /* (12-21) boot-arg modem_dl_buffers */
 static uint32_t dl_done[4];
 static unsigned dl_seen, dl_said;
+static void data_packet(const uint8_t *p, uint32_t len);
+static volatile uint32_t data_conf_ok_early, data_channel_early = 181;     /* (set with the bearer, read here) */
 
 /* (12-21) the downlink packets the modem put in the buffers: from our done to its rear; each buffer given back (fore) */
 static void
@@ -1834,6 +1836,15 @@ pktproc_poll(void)
 				    version, version == 6 ? " next header " : "", version == 6 ? next : 0,
 				    version == 6 && next == 58 ? " ICMPv6 type " : "", version == 6 && next == 58 ? (w10 & 0xff) : 0);
 				dl_said++;
+			}
+			if (data_conf_ok_early && ch == data_channel_early && addr >= dl[q][2] && len > 0 && len <= PKTPROC_PACKET &&
+			    addr + len <= PKTPROC_CP_BASE + PKTPROC_MAPPED) {
+				static uint8_t one[PKTPROC_PACKET];
+
+				for (uint32_t i = 0; i < len; i++) {
+					one[i] = pktproc[(addr - PKTPROC_CP_BASE) + i];
+				}
+				data_packet(one, len);
 			}
 			wr(e, 0, dl[q][2] + PKTPROC_PACKET * dl_done[q]);
 			wr(e, 4, (dl_done[q] == 0 ? 0x80u << 8 : 0) | (dl_done[q] == n - 1 ? 0x08u << 8 : 0));
@@ -2337,6 +2348,72 @@ slot_map_sysctl SYSCTL_HANDLER_ARGS
  * answer. kern.hakios.modem_ims_register=1, root. Nothing of the addresses is ever printed.
  */
 static unsigned call_id = 1;
+/*
+ * (12-22) the call's state for iOS (HKPhone's CallKit provider): kern.hakios.modem_call_state reads "STATE SEQ ID",
+ * STATE idle / incoming / dialing / alerting / active / held / ended, SEQ counting every change. Never the number.
+ */
+static volatile unsigned call_st, call_seq;
+static const char *const call_st_names[7] = { "idle", "incoming", "dialing", "alerting", "active", "held", "ended" };
+
+static char call_number[32];   /* (12-22) the caller's number for iOS's call screen: never printed, wiped at the end */
+
+static void
+call_state_set(unsigned st)
+{
+	if (st != call_st) {
+		call_st = st;
+		call_seq++;
+	}
+	if (st == 0 || st == 6) {
+		bzero(call_number, sizeof(call_number));
+	}
+}
+
+/* the ring's caller ("tel:+1...", "sip:+1...@...", or digits): its digits and + * # only */
+static void
+call_number_set(const uint8_t *p, uint32_t n)
+{
+	uint32_t k = 0, i = 0;
+
+	bzero(call_number, sizeof(call_number));
+	if (n >= 4 && (memcmp(p, "sip:", 4) == 0 || memcmp(p, "tel:", 4) == 0)) {
+		i = 4;
+	}
+	for (; i < n && k + 1 < sizeof(call_number); i++) {
+		uint8_t c = p[i];
+
+		if (c == '@' || c == ';' || c == 0) {
+			break;
+		}
+		if ((c >= '0' && c <= '9') || (c == '+' && k == 0) || c == '*' || c == '#') {
+			call_number[k++] = (char)c;
+		}
+	}
+}
+
+static int
+call_number_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (proc_suser(current_proc()) != 0 && kauth_cred_getuid(kauth_cred_get()) != 501) {
+		return EPERM;
+	}
+	return SYSCTL_OUT(req, call_number, strlen(call_number) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_call_number, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    call_number_sysctl, "A", "the incoming call's number, for the call screen (root or mobile); empty when not known");
+
+static int
+call_state_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	char text[40];
+
+	snprintf(text, sizeof(text), "%s %u %u", call_st_names[call_st < 7 ? call_st : 0], call_seq, call_id);
+	return sysctl_handle_string(oidp, text, sizeof(text), req);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_call_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, call_state_sysctl, "A",
+    "the call: idle/incoming/dialing/alerting/active/held/ended, change count, call id");
 static unsigned call_audio = 1;         /* (12-21) boot-arg modem_call_audio */
 extern void zuma_aoc_voice(int on);
 
@@ -2358,8 +2435,9 @@ call_sysctl SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (proc_suser(current_proc()) != 0) {
-		return EPERM;
+	if (proc_suser(current_proc()) != 0 &&
+	    !(kauth_cred_getuid(kauth_cred_get()) == 501 && (((text[0] == 'a' || text[0] == 'h') && text[1] == 0) || text[0] == 'd'))) {
+		return EPERM;           /* (12-22: answer, hang up and dial also for mobile: HKPhone, iOS's CallKit side, dials what the owner taps) */
 	}
 	if (text[0] == 'a' && text[1] == 0) {
 		const uint8_t answer[6] = { 1, 0, 1, 0, 0, 0 };
@@ -2398,8 +2476,359 @@ call_sysctl SYSCTL_HANDLER_ARGS
 	}
 	return EINVAL;
 }
-SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_call, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, call_sysctl, "A",
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_call, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0, call_sysctl, "A",
     "a: answer, h: hang up, d<number>: dial");
+
+/*
+ * (12-22) Mobile data, for MMS first: the internet bearer (CID 1, set up with 0x0600 by userland) carries its packets on
+ * the plain RAW queue, channel 180 + CID (Google's SIPC_CH_EX_ID_PDP_0 181 = rmnet0; the IMS bearer's one stray packet
+ * came on 182). For userland (a utun daemon), root only, nothing of a packet or an address ever printed:
+ *   kern.hakios.modem_data_conf  binary: the bearer's IPv4 address, DNS 1, DNS 2 (12 bytes), empty without a bearer
+ *   kern.hakios.modem_data_rx    binary: the oldest packet received (empty when none)
+ *   kern.hakios.modem_data_tx    write one IPv4/IPv6 packet (20..1500 bytes) to send
+ *   kern.hakios.modem_data_stats "rx tx dropped channel"
+ */
+#define DATA_Q          128
+#define DATA_MAX        1600
+static uint8_t data_q[DATA_Q][DATA_MAX];
+static uint16_t data_qlen[DATA_Q];
+static volatile uint32_t data_first, data_next;
+static unsigned data_ch239;     /* (12-22) packets taken from channel 239 */
+static uint8_t data_conf[12];
+static volatile uint32_t data_conf_ok, data_channel = 181, data_rx, data_tx, data_drop;
+
+/* from the modem's thread: the internet bearer's setup answer (body after the 12-byte head) */
+static void
+data_bearer(const uint8_t *body, uint32_t len)
+{
+	if (len < 132 || (body[0] | body[1] << 8) != 0 || body[2] == 2 || body[2] < 1 || body[2] > 15 || (body[3] != 1 && body[3] != 2)) {
+		return;
+	}
+	memcpy(data_conf, body + 5, 4);
+	memcpy(data_conf + 4, body + 0x1a, 4);
+	memcpy(data_conf + 8, body + 0x2e, 4);
+	data_channel = 180 + body[2];
+	data_conf_ok = 1;
+	data_channel_early = data_channel;
+	data_conf_ok_early = 1;
+	printf("modem: 9: DATA: the internet bearer is up (CID %u, PDP type %u, channel %u); its addresses kept, not shown\n", body[2], body[4],
+	    data_channel);
+}
+
+/* from the modem's thread: one packet of the internet bearer */
+static void
+data_packet(const uint8_t *p, uint32_t len)
+{
+	if (len == 0 || len > DATA_MAX || data_next - data_first >= DATA_Q) {
+		data_drop++;
+		return;
+	}
+	memcpy(data_q[data_next % DATA_Q], p, len);
+	data_qlen[data_next % DATA_Q] = (uint16_t)len;
+	__sync_synchronize();
+	data_next++;
+	data_rx++;
+}
+
+static int
+data_conf_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	return SYSCTL_OUT(req, data_conf, data_conf_ok ? sizeof(data_conf) : 0);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_data_conf, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, data_conf_sysctl, "S",
+    "root: the internet bearer's IPv4 address and DNS (binary)");
+
+static int
+data_rx_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t f = data_first;
+	int error;
+
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (data_next == f) {
+		return SYSCTL_OUT(req, data_q[0], 0);
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, data_qlen[f % DATA_Q]);
+	}
+	error = SYSCTL_OUT(req, data_q[f % DATA_Q], data_qlen[f % DATA_Q]);
+	if (error == 0) {
+		data_first = f + 1;
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_data_rx, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, data_rx_sysctl, "S",
+    "root: the oldest packet of the internet bearer (binary, taken when read)");
+
+static int
+data_tx_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static uint8_t pkt[1500];
+	size_t n;
+	int error;
+
+	if (proc_suser(current_proc()) != 0) {
+		return EPERM;
+	}
+	if (req->newptr == USER_ADDR_NULL) {
+		return 0;
+	}
+	n = req->newlen;
+	if (n < 20 || n > sizeof(pkt)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, pkt, n);
+	if (error != 0) {
+		return error;
+	}
+	if ((pkt[0] >> 4) != 4 && (pkt[0] >> 4) != 6) {
+		return EINVAL;
+	}
+	if (!data_conf_ok || !frame_put(&RAW_TX, (uint8_t)data_channel, NULL, 0, pkt, (uint32_t)n)) {
+		bzero(pkt, n);
+		return EIO;
+	}
+	bzero(pkt, n);
+	message(MSG_SEND_RAW);
+	data_tx++;
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_data_tx, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, data_tx_sysctl, "S",
+    "root: send one packet on the internet bearer (binary)");
+
+static int
+data_stats_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char t[200];
+
+	char r[96];
+	r[0] = 0;
+	if (pktproc != NULL) {
+		snprintf(r, sizeof(r), " | dl seen %u; ch239 %u; q fore/rear %u/%u %u/%u %u/%u %u/%u", dl_seen, data_ch239,
+		    rd(pktproc + 4, 12), rd(pktproc + 4, 16), rd(pktproc + 24, 12), rd(pktproc + 24, 16),
+		    rd(pktproc + 44, 12), rd(pktproc + 44, 16), rd(pktproc + 64, 12), rd(pktproc + 64, 16));
+	}
+	snprintf(t, sizeof(t), "%u %u %u %u%s", data_rx, data_tx, data_drop, data_channel, r);
+	return SYSCTL_OUT(req, t, strlen(t) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_data_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, data_stats_sysctl, "A",
+    "the internet bearer's packets: received, sent, dropped; its channel");
+
+/*
+ * (12-22) SMS over IMS (the modem's own IMS: AIMS), as omamobile's service.py (MIT) does it:
+ *   IND_AIMS_NEW_SMS 0x0d1e (and IND_NEW_SMS 0x010c): reference at 8, length at 9, then the service centre's address
+ *   (a length byte and the address) and the TPDU; acknowledged with AIMS_SEND_SMS_ACK 0x0d1d {u32 1, u8 reference,
+ *   u32 0} once it is in our queue. Status reports (0x0d20, 0x010d) only acknowledged.
+ *   AIMS_SEND_SMS 0x0d1b: 260 bytes, the service centre (13 bytes, GET_SMSC_ADDR 0x0108's answer as it is), the TPDU's
+ *   length, the TPDU; its answer has the cause (u32) at 249 of the body.
+ * For iOS (the Messages bridge in imagent), root or mobile only, NOTHING of a message ever printed:
+ *   kern.hakios.modem_sms_in    "SEQ HEX" the oldest received message (service centre + TPDU), "" when none
+ *   kern.hakios.modem_sms_pop   SEQ: that one taken (the bridge has it safe)
+ *   kern.hakios.modem_sms_send  write a TPDU in hex; read "SEQ STATE CAUSE" (state 0 idle, 1 sending, 2 sent, 3 failed)
+ */
+#define SMS_Q           16
+#define SMS_MAX         256
+static uint8_t sms_q[SMS_Q][SMS_MAX];
+static uint16_t sms_qlen[SMS_Q];
+static volatile uint32_t sms_first, sms_next;          /* (one writer each: the modem's thread sms_next, the bridge sms_first) */
+static uint8_t sms_smsc[13];
+static volatile uint32_t sms_smsc_ok, sms_send_seq, sms_send_state, sms_send_cause, sms_send_pending;
+static uint8_t sms_send_tpdu[200];
+static uint32_t sms_send_len;
+
+static bool
+sms_caller_ok(void)
+{
+	return proc_suser(current_proc()) == 0 || kauth_cred_getuid(kauth_cred_get()) == 501;
+}
+
+static void
+sms_send_now(void)
+{
+	static uint8_t pl[260];
+
+	bzero(pl, sizeof(pl));
+	memcpy(pl, sms_smsc, 13);
+	pl[13] = (uint8_t)sms_send_len;
+	memcpy(pl + 14, sms_send_tpdu, sms_send_len);
+	sms_send_pending = 0;
+	printf("modem: 9: SMS: sending one part (%u bytes)\n", sms_send_len);
+	if (!sit_request(0x0d1b, pl, sizeof(pl))) {
+		sms_send_state = 3;
+		sms_send_cause = 0xffffffffu;
+	}
+}
+
+/* from the modem's thread: an incoming message (type 2, 0x0d1e / 0x010c) or status report (0x0d20 / 0x010d) */
+static void
+sms_incoming(unsigned id, const uint8_t *payload, uint32_t length)
+{
+	uint8_t ack[9] = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+	unsigned n = length > 9 ? payload[9] : 0;
+
+	if (length < 10 || n < 1 || 10 + n > length) {
+		printf("modem: 9: SMS: an incoming message of a layout not known (%u bytes): not acknowledged\n", length);
+		return;
+	}
+	if (id == 0x0d1e || id == 0x010c) {
+		if (sms_next - sms_first >= SMS_Q || n > SMS_MAX) {
+			printf("modem: 9: SMS: the queue is full: not acknowledged (the network sends it again)\n");
+			return;
+		}
+		memcpy(sms_q[sms_next % SMS_Q], payload + 10, n);
+		sms_qlen[sms_next % SMS_Q] = (uint16_t)n;
+		__sync_synchronize();
+		sms_next++;
+	}
+	ack[4] = payload[8];
+	printf("modem: 9: SMS: %s received (%u bytes, %u waiting), acknowledged\n", (id == 0x0d1e || id == 0x010c) ? "a message" :
+	    "a status report", n, sms_next - sms_first);
+	(void)sit_request(id >= 0x0d00 ? 0x0d1d : 0x0102, ack, sizeof(ack));
+}
+
+/* from the modem's thread: the answers of 0x0108 and 0x0d1b (body after the 12-byte head) */
+static void
+sms_answer(unsigned id, unsigned error, const uint8_t *body, uint32_t len)
+{
+	if (id == 0x0108) {
+		if (error == 0 && len >= 13 && body[0] >= 1 && body[0] <= 12) {
+			memcpy(sms_smsc, body, 13);
+			sms_smsc_ok = 1;
+			printf("modem: 9: SMS: the service centre is known (not shown)\n");
+			if (sms_send_pending) {
+				sms_send_now();
+			}
+		} else if (sms_send_pending) {
+			sms_send_pending = 0;
+			sms_send_state = 3;
+			sms_send_cause = 0xfffffffeu;
+			printf("modem: 9: SMS: no service centre (error %u): not sent\n", error);
+		}
+	} else if (id == 0x0d1b) {
+		uint32_t cause = len >= 253 ? (body[249] | body[250] << 8 | body[251] << 16 | (uint32_t)body[252] << 24) : 0xfffffffdu;
+
+		sms_send_cause = error ? error : cause;
+		sms_send_state = (error == 0 && cause == 0) ? 2 : 3;
+		printf("modem: 9: SMS: %s (error %u, cause %u)\n", sms_send_state == 2 ? "SENT" : "NOT SENT", error, cause);
+	}
+}
+
+static int
+hexval(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static int
+sms_in_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	static char text[16 + 2 * SMS_MAX];
+	uint32_t f = sms_first;
+
+	if (!sms_caller_ok()) {
+		return EPERM;
+	}
+	text[0] = 0;
+	if (sms_next != f) {
+		unsigned n = sms_qlen[f % SMS_Q];
+		int o = snprintf(text, sizeof(text), "%u ", f);
+
+		for (unsigned i = 0; i < n && o + 2 < (int)sizeof(text); i++, o += 2) {
+			snprintf(text + o, 3, "%02x", sms_q[f % SMS_Q][i]);
+		}
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_sms_in, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0, sms_in_sysctl, "A",
+    "the oldest received SMS: SEQ HEX (root or mobile)");
+
+static int
+sms_pop_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = -1;
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (!sms_caller_ok()) {
+		return EPERM;
+	}
+	if ((uint32_t)value != sms_first || sms_first == sms_next) {
+		return ENOENT;
+	}
+	bzero(sms_q[sms_first % SMS_Q], SMS_MAX);
+	sms_first++;
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_sms_pop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0, sms_pop_sysctl, "I",
+    "SEQ: the received SMS taken (root or mobile)");
+
+static int
+sms_send_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	static char text[2 * sizeof(sms_send_tpdu) + 4];
+	int error;
+	size_t l;
+
+	if (!sms_caller_ok()) {
+		return EPERM;
+	}
+	if (req->newptr == USER_ADDR_NULL) {
+		snprintf(text, sizeof(text), "%u %u %u", sms_send_seq, sms_send_state, sms_send_cause);
+		return SYSCTL_OUT(req, text, strlen(text) + 1);
+	}
+	text[0] = 0;
+	error = sysctl_handle_string(oidp, text, sizeof(text), req);
+	if (error != 0) {
+		return error;
+	}
+	l = strlen(text);
+	if (l < 4 || (l & 1) || l / 2 > 175) {
+		return EINVAL;
+	}
+	if (sms_send_state == 1) {
+		return EBUSY;
+	}
+	for (size_t i = 0; i < l / 2; i++) {
+		int h = hexval(text[2 * i]), lo = hexval(text[2 * i + 1]);
+
+		if (h < 0 || lo < 0) {
+			return EINVAL;
+		}
+		sms_send_tpdu[i] = (uint8_t)(h << 4 | lo);
+	}
+	bzero(text, sizeof(text));
+	sms_send_len = (uint32_t)(l / 2);
+	sms_send_seq++;
+	sms_send_state = 1;
+	sms_send_cause = 0;
+	if (sms_smsc_ok) {
+		sms_send_now();
+	} else {
+		sms_send_pending = 1;
+		if (!sit_request(0x0108, NULL, 0)) {
+			sms_send_pending = 0;
+			sms_send_state = 3;
+			return EIO;
+		}
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_sms_send, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0, sms_send_sysctl, "A",
+    "write a TPDU in hex to send it; read SEQ STATE CAUSE (root or mobile)");
 
 static uint8_t ims_resp[300];
 static uint32_t ims_resp_len;
@@ -3934,12 +4363,31 @@ frames_say(const struct queue *q)
 					ims_resp_len = length - 12;
 					printf("modem: 9: IMS connection up (CID 2, PDP type %u); kept for kern.hakios.modem_ims_register\n", payload[16]);
 				}
+				if (id == 0x0600 && (payload[10] | payload[11] << 8) == 0) {
+					data_bearer(payload + 12, length - 12);
+				}
+				if (id == 0x0108 || id == 0x0d1b) {
+					sms_answer(id, payload[10] | payload[11] << 8, payload + 12, length - 12);
+				}
 				printf("modem: %u: SIM stack %u: answer 0x%04x %s (token 0x%x, error %u), %u bytes:%s\n", step, channel - CH_RIL + 1, id,
 				    name, payload[6] | payload[7] << 8, payload[10] | payload[11] << 8, length - head, shown > head ? text + 3 * head : " (not shown)");
+			} else if (type == 2 && (id == 0x0d1e || id == 0x010c || id == 0x0d20 || id == 0x010d)) {
+				sms_incoming(id, payload, length);
 			} else if (type == 2 && id == 0x0d01 && length >= 13) {
 				/* (12-21) IND_AIMS_CALL_RING: type u16, call id, number length u16, number -- the number NEVER said */
 				call_id = payload[10];
-				printf("modem: 9: CALL: ringing (incoming), call id %u, type %u\n", payload[10], payload[8] | payload[9] << 8);
+				{
+					uint32_t nl = payload[11] | payload[12] << 8;
+
+					if (nl <= 513 && 13 + nl <= length) {
+						call_number_set(payload + 13, nl);
+					}
+				}
+				printf("modem: 9: CALL: ringing (incoming), call id %u, type %u, caller %s\n", payload[10], payload[8] | payload[9] << 8,
+				    call_number[0] ? "known (not shown)" : "not given");
+				if (call_st == 0 || call_st == 6) {
+					call_state_set(1);
+				}
 			} else if (type == 2 && id == 0x0d04 && length >= 16) {
 				/* (12-21) IND_AIMS_CALL_STATUS: type u16, call id, state, multiparty, users, ..., cause at 15 */
 				static const char *const states[9] = { "active", "held", "dialing", "ringing out", "ringing in", "waiting",
@@ -3948,6 +4396,14 @@ frames_say(const struct queue *q)
 				call_id = payload[10];
 				printf("modem: 9: CALL: call id %u %s (state %u, cause %u)\n", payload[10],
 				    payload[11] <= 8 ? states[payload[11]] : "?", payload[11], payload[15]);
+				{
+					/* modem states: 0/8 active, 1/7 held, 2 dialing, 3 ringing out, 4 ringing in, 5 waiting, 6 ended */
+					static const unsigned to_st[9] = { 4, 5, 2, 3, 1, 1, 6, 5, 4 };
+
+					if (payload[11] <= 8) {
+						call_state_set(to_st[payload[11]]);
+					}
+				}
 				if (payload[11] == 0 || payload[11] == 8 || payload[11] == 2 || payload[11] == 3) {
 					in_call = 1;            /* dialing/ringing out/active: the link stays up */
 				} else if (payload[11] == 6) {
@@ -4310,6 +4766,13 @@ raw_serve(void)
 			rfs_message(payload, length);   /* (the modem's own frames here carry 0: whole messages all the same) */
 		} else if (channel == CH_AT) {
 			at_say(payload, length < 2048 ? length : 2048);
+		} else if (channel == data_channel && data_conf_ok) {
+			data_packet(payload, length < 2048 ? length : 2048);
+		} else if (channel == 239 && data_conf_ok && length >= 20 && (payload[0] >> 4) == 4 &&
+		    memcmp(payload + 16, data_conf, 4) == 0) {
+			/* (12-22) the MMS server's replies come on channel 239: IPv4 to our own address goes to the data path */
+			data_ch239++;
+			data_packet(payload, length < 2048 ? length : 2048);
 		} else if (channel == CH_GNSS_BOOT) {
 			talked_at = now_ms();
 			bzero(gnss_answer, sizeof(gnss_answer));

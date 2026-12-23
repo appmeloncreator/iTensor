@@ -1802,6 +1802,9 @@ sb_clip_hold_install(void)
 	method_setImplementation(m, (IMP)sb_add_modifier);
 }
 
+/* the status bar's cellular icon from the modem (src/cell_sb.h) */
+#include "cell_sb.h"
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1829,6 +1832,7 @@ hakios_springboard_init(void)
 		});
 		return;
 	}
+	cell_start();
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
 	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks

@@ -1095,6 +1095,56 @@ amp_set_gain(int chip, bool protected)
 	printf("zuma amp: %s: gain %u (%s)\n", chip ? "right" : "left", gain, protected ? "protected" : "NOT protected");
 }
 
+/* chip CHIP powered up (gain and DAC source already set) or down: Linux's "Main AMP" PRE_PMU / POST_PMD for one chip */
+static void
+amp_chip_up(int chip)
+{
+	uint32_t st = 0;
+	int ms;
+
+	amp_test_key(chip, true);
+	amp_write(chip, 0x2084, 0x002f1aa0);    /* cs35l41_pup_patch */
+	amp_test_key(chip, false);
+	amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 1);
+	for (ms = 0; ms < 100; ms++) {
+		if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PUP_DONE_MASK)) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	amp_write(chip, L41_IRQ1_STATUS1, L41_PUP_DONE_MASK);
+	amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, L41_AMP_EN_MASK);
+	printf("zuma amp: %s: powered up (%s after %d ms)\n", chip ? "right" : "left",
+	    (st & L41_PUP_DONE_MASK) ? "PUP_DONE" : "NO PUP_DONE", ms);
+	amp_say_status(chip, "on");
+}
+
+static void
+amp_chip_down(int chip)
+{
+	uint32_t st = 0;
+	int ms;
+
+	amp_say_status(chip, "before off");
+	if (mode >= 4) {
+		protection_pause(chip);
+	}
+	amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, 0);
+	amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 0);
+	for (ms = 0; ms < 100; ms++) {
+		if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PDN_DONE_MASK)) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	amp_write(chip, L41_IRQ1_STATUS1, L41_PDN_DONE_MASK);
+	amp_test_key(chip, true);
+	amp_write(chip, 0x2084, 0x002f1aa3);    /* cs35l41_pdn_patch */
+	amp_test_key(chip, false);
+	printf("zuma amp: %s: powered down (%s after %d ms)\n", chip ? "right" : "left",
+	    (st & L41_PDN_DONE_MASK) ? "PDN_DONE" : "NO PDN_DONE", ms);
+}
+
 /* both amplifiers on (the AoC's TDM running) or off: Linux's "Main AMP" PRE_PMU / POST_PMD (cs35l41_global_enable) */
 int akita_amp_speaker(int on);
 int
@@ -1114,47 +1164,38 @@ akita_amp_speaker(int on)
 		return -1;
 	}
 	for (int chip = 0; chip < 2; chip++) {
-		uint32_t st = 0;
-		int ms;
-
 		if (on) {
 			/* (on failure the DAC stays on ASP RX1: what amp=2 plays, at the lower gain) */
 			amp_set_gain(chip, mode >= 4 && protection_loaded[chip] && protection_start(chip));
-			amp_test_key(chip, true);
-			amp_write(chip, 0x2084, 0x002f1aa0);    /* cs35l41_pup_patch */
-			amp_test_key(chip, false);
-			amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 1);
-			for (ms = 0; ms < 100; ms++) {
-				if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PUP_DONE_MASK)) {
-					break;
-				}
-				sleep_ms(1);
-			}
-			amp_write(chip, L41_IRQ1_STATUS1, L41_PUP_DONE_MASK);
-			amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, L41_AMP_EN_MASK);
-			printf("zuma amp: %s: powered up (%s after %d ms)\n", chip ? "right" : "left",
-			    (st & L41_PUP_DONE_MASK) ? "PUP_DONE" : "NO PUP_DONE", ms);
-			amp_say_status(chip, "on");
+			amp_chip_up(chip);
 		} else {
-			amp_say_status(chip, "before off");
-			if (mode >= 4) {
-				protection_pause(chip);
-			}
-			amp_update(chip, L41_PWR_CTRL2, L41_AMP_EN_MASK, 0);
-			amp_update(chip, L41_PWR_CTRL1, L41_GLOBAL_EN_MASK, 0);
-			for (ms = 0; ms < 100; ms++) {
-				if (amp_read(chip, L41_IRQ1_STATUS1, &st) && (st & L41_PDN_DONE_MASK)) {
-					break;
-				}
-				sleep_ms(1);
-			}
-			amp_write(chip, L41_IRQ1_STATUS1, L41_PDN_DONE_MASK);
-			amp_test_key(chip, true);
-			amp_write(chip, 0x2084, 0x002f1aa3);    /* cs35l41_pdn_patch */
-			amp_test_key(chip, false);
-			printf("zuma amp: %s: powered down (%s after %d ms)\n", chip ? "right" : "left",
-			    (st & L41_PDN_DONE_MASK) ? "PDN_DONE" : "NO PDN_DONE", ms);
+			amp_chip_down(chip);
 		}
+	}
+	return 0;
+}
+
+/*
+ * (12-22) A call on the earpiece: the top amplifier (the left one: the earpiece) alone, its DAC straight from the ASP
+ * (no protection) at gain 6 -- Google's earpiece path in caiman's mixer_paths.xml -- and the bottom one (right) off.
+ */
+int akita_amp_earpiece(int on);
+int
+akita_amp_earpiece(int on)
+{
+	if (!amps_ready || !speaker_allowed) {
+		return -1;
+	}
+	if (on) {
+		if (mode >= 4) {
+			protection_pause(0);            /* (the protection paused if it ran; the DAC back on ASP RX1) */
+		}
+		amp_update(0, L41_DAC_PCM1_SRC, L41_ASP_SOURCE_MASK, L41_DACPCM_ASPRX1);
+		amp_update(0, L41_AMP_GAIN_CTRL, L41_AMP_GAIN_PCM_MASK, GAIN_UNPROTECTED << L41_AMP_GAIN_PCM_SHIFT);
+		printf("zuma amp: left: the EARPIECE (gain %u, unprotected); the right one stays off\n", GAIN_UNPROTECTED);
+		amp_chip_up(0);
+	} else {
+		amp_chip_down(0);
 	}
 	return 0;
 }

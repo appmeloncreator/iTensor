@@ -18,8 +18,8 @@ static void
 quiet_spinners(void)
 {
 	static const char *lc = "/var/jb/usr/bin/launchctl";
-	/* (imagent, Messages' agent, the same at 150 % with no SIM and no network to reach) */
-	static const char *jobs[] = { "system/com.apple.accessibility.axassetsd", "user/501/com.apple.imagent" };
+	/* (12-22: imagent no longer here: with the SIM it carries texts, the SMS bridge lives in it) */
+	static const char *jobs[] = { "system/com.apple.accessibility.axassetsd" };
 	pid_t pid;
 	int st;
 
